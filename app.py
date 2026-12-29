@@ -612,7 +612,7 @@ else:
         st.dataframe(hh, use_container_width=True)
 
 
-st.caption(
+st.caption("Basketball Matchup Lab")
     "Model: recent scoring, defensive averages, "
     "shrunk win rates and head-to-head counts. "
     "No injuries, pace adjustments or live odds. "
