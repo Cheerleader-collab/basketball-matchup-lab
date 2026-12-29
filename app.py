@@ -617,5 +617,3 @@ st.caption(
     "shrunk win rates and head-to-head counts. "
     "No injuries, pace adjustments or live odds. "
     "Historical records do not guarantee future outcomes."
-)
-')
