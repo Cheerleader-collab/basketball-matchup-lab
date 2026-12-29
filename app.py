@@ -1,621 +1,233 @@
-
 import streamlit as st
 import pandas as pd
 import requests
+import math
 from datetime import date, timedelta
 
-st.set_page_config(
-    page_title="Basketball Matchup Lab",
-    layout="wide"
-)
-
+st.set_page_config(page_title="Basketball Matchup Lab", layout="wide")
 st.title("🏀 Basketball Matchup Lab")
-
-league = st.sidebar.selectbox(
-    "League",
-    ["NBA", "NCAA Men Division I"]
-)
-
+league = st.sidebar.selectbox("League", ["NBA", "NCAA Men Division I"])
 path = "nba" if league == "NBA" else "mens-college-basketball"
-
-base = (
-    f"https://site.api.espn.com/apis/site/v2/"
-    f"sports/basketball/{path}/scoreboard"
-)
-
+home_factor = st.sidebar.slider("Home-court margin adjustment (points)", 0.0, 6.0, 2.0, 0.5)
+spread_sd = st.sidebar.slider("Margin uncertainty (standard deviation)", 6.0, 22.0, 12.0 if league == "NBA" else 11.0, 0.5)
+st.sidebar.caption("Parameters are starting assumptions, not fitted estimates.")
 
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch(day, league_path):
-    url = (
-        f"https://site.api.espn.com/apis/site/v2/"
-        f"sports/basketball/{league_path}/scoreboard"
-    )
-
-    params = {
-        "dates": day.replace("-", ""),
-        "limit": 500 if league_path != "nba" else 100
-    }
-
+    url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/{league_path}/scoreboard"
+    params = {"dates": day.replace("-", ""), "limit": 500 if league_path != "nba" else 100}
     if league_path != "nba":
         params["groups"] = 50
-
     r = requests.get(url, params=params, timeout=20)
     r.raise_for_status()
-
     rows = []
-
     for e in r.json().get("events", []):
         c = e["competitions"][0]
         status = c.get("status", {}).get("type", {})
-
-        teams = {
-            x["homeAway"]: x
-            for x in c["competitors"]
-        }
-
+        teams = {x["homeAway"]: x for x in c["competitors"]}
         if not {"home", "away"} <= teams.keys():
             continue
-
         h, a = teams["home"], teams["away"]
-
-        if any(
-            x.get("team", {}).get("id") is None
-            for x in (h, a)
-        ):
+        if any(x.get("team", {}).get("id") is None for x in (h, a)):
             continue
-
         def score(x):
             try:
                 return float(x.get("score"))
             except (TypeError, ValueError):
                 return None
-
-        rows.append(dict(
-            id=e["id"],
-            date=e["date"][:10],
-            home=h["team"]["displayName"],
-            away=a["team"]["displayName"],
-            hid=h["team"]["id"],
-            aid=a["team"]["id"],
-            hs=score(h),
-            as_=score(a),
-            final=bool(status.get("completed")),
-            status=status.get("description", ""),
-            time=e["date"]
-        ))
-
+        rows.append(dict(id=e["id"], date=e["date"][:10],
+            home=h["team"]["displayName"], away=a["team"]["displayName"],
+            hid=str(h["team"]["id"]), aid=str(a["team"]["id"]),
+            hs=score(h), as_=score(a), final=bool(status.get("completed")),
+            status=status.get("description", ""), time=e["date"],
+            neutral=bool(c.get("neutralSite", False))))
     return rows
 
-
 def load(start, end):
-    rows = []
-    errors = []
+    rows, errors = [], []
     d = start
     bar = st.progress(0)
-    n = (end - start).days + 1
-
+    n = (end-start).days+1
     while d <= end:
         try:
             rows.extend(fetch(d.isoformat(), path))
         except Exception:
             errors.append(str(d))
-
-        bar.progress(((d - start).days + 1) / n)
+        bar.progress(((d-start).days+1)/n)
         d += timedelta(days=1)
-
     bar.empty()
-
     if errors:
-        st.warning(
-            "Some dates could not be loaded: "
-            + ", ".join(errors)
-        )
+        st.warning("Could not load: " + ", ".join(errors))
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).drop_duplicates("id").sort_values("time")
 
-    if rows:
-        return pd.DataFrame(rows).drop_duplicates("id")
+def completed(df):
+    return df[df.final & df.hs.notna() & df.as_.notna()].sort_values("time")
 
-    return pd.DataFrame()
-
-
-def predict(history, h, a):
-    # Recent win-rate model with historical shrinkage.
-
-    def rate(t):
-        sub = history[
-            (history.hid == t) |
-            (history.aid == t)
-        ].tail(20)
-
-        wins = (
-            ((sub.hid == t) & (sub.hs > sub.as_)) |
-            ((sub.aid == t) & (sub.as_ > sub.hs))
-        )
-
-        return (wins.sum() + 3) / (len(sub) + 6)
-
-    hr = rate(h)
-    ar = rate(a)
-
-    p = (hr + (1 - ar)) / 2
-
-    hh = history[
-        ((history.hid == h) & (history.aid == a)) |
-        ((history.hid == a) & (history.aid == h))
-    ]
-
-    wins = (
-        ((hh.hid == h) & (hh.hs > hh.as_)) |
-        ((hh.aid == h) & (hh.as_ > hh.hs))
-    ).sum()
-
-    p = (p * 12 + wins) / (12 + len(hh))
-
-    return float(p), len(hh), int(wins)
-
-
-# NEW: PROJECTED POINTS MODEL
-
-def predict_points(history, h, a):
-    if history.empty:
-        return None, None, None
-
-    # League-wide scoring averages.
-    league_home = float(history.hs.mean())
-    league_away = float(history.as_.mean())
-
-    # Average scoring and defensive performance.
-    def team_stats(team):
-        sub = history[
-            (history.hid == team) |
-            (history.aid == team)
-        ].tail(20)
-
-        scored = []
-        allowed = []
-
-        for _, game in sub.iterrows():
-            if game.hid == team:
-                scored.append(game.hs)
-                allowed.append(game.as_)
-            else:
-                scored.append(game.as_)
-                allowed.append(game.hs)
-
-        # Shrink small samples toward league average.
-        baseline = (league_home + league_away) / 2
-        weight = 5
-
-        offense = (
-            sum(scored) + weight * baseline
-        ) / (len(scored) + weight)
-
-        defense = (
-            sum(allowed) + weight * baseline
-        ) / (len(allowed) + weight)
-
-        return offense, defense
-
-    h_off, h_def = team_stats(h)
-    a_off, a_def = team_stats(a)
-
-    home_points = (
-        (h_off + a_def) / 2
-        + (league_home - league_away) / 2
-    )
-
-    away_points = (
-        (a_off + h_def) / 2
-        - (league_home - league_away) / 2
-    )
-
-    home_points = round(max(0, home_points), 1)
-    away_points = round(max(0, away_points), 1)
-
-    total = round(home_points + away_points, 1)
-
-    return home_points, away_points, total
-
-
-def total_lean(projected, line):
-    difference = round(projected - line, 1)
-
-    if difference > 0:
-        lean = "OVER"
-    elif difference < 0:
-        lean = "UNDER"
-    else:
-        lean = "NO LEAN"
-
-    return difference, lean
-
+def model(history, h, a, neutral=False):
+    # All inputs must be completed games strictly before the prediction date.
+    lh = float(history.hs.mean())
+    la = float(history.as_.mean())
+    base = (lh + la)/2
+    # Neutralize the historical home/away scoring gap before adding
+    # the configurable home margin once.
+    venue = (lh-la)/2
+    def stats(team, home):
+        sub = history[(history.hid == team) | (history.aid == team)].tail(20)
+        games = []
+        for g in sub.itertuples(index=False):
+            at_home = g.hid == team
+            scored, allowed = (g.hs, g.as_) if at_home else (g.as_, g.hs)
+            v = 0 if g.neutral else (venue if at_home else -venue)
+            games.append((at_home, scored-v, allowed+v))
+        # Blend recent form and venue-specific form, shrinking to league mean.
+        def estimate(subset):
+            weight = 5.0
+            return ((sum(x[1] for x in subset)+weight*base)/(len(subset)+weight),
+                    (sum(x[2] for x in subset)+weight*base)/(len(subset)+weight))
+        values = []
+        for n, weight in [(5, .25), (10, .35), (20, .40)]:
+            recent = games[-n:]
+            all_off, all_def = estimate(recent)
+            venue_games = [x for x in recent if x[0] == home]
+            vo, vd = estimate(venue_games)
+            values.append((weight, .7*all_off+.3*vo, .7*all_def+.3*vd))
+        return sum(w*o for w,o,d in values), sum(w*d for w,o,d in values), len(games)
+    ho, hd, hn = stats(h, True)
+    ao, ad, an = stats(a, False)
+    advantage = 0 if neutral else home_factor/2
+    hp = max(0, (ho+ad)/2 + advantage)
+    ap = max(0, (ao+hd)/2 - advantage)
+    hp, ap = round(hp, 1), round(ap, 1)
+    margin = hp-ap
+    p = .5*(1+math.erf(margin/(spread_sd*math.sqrt(2))))
+    return hp, ap, round(hp+ap, 1), p, hn, an
 
 today = date.today()
-
-st.caption(
-    "Source: ESPN public scoreboard. "
-    "Dates are UTC. Predictions are experimental "
-    "and are not guaranteed outcomes."
-)
-
-mode = st.radio(
-    "Workspace",
-    ["Daily scan", "Backtest", "Data explorer"],
-    horizontal=True
-)
-
-
-# DAILY SCAN
+st.caption("ESPN public scoreboard • UTC dates • Experimental model, not guaranteed outcomes.")
+mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer"], horizontal=True)
 
 if mode == "Daily scan":
-
     target = st.date_input("Game date", today)
-
-    look = st.slider(
-        "History lookback (days)",
-        30, 730, 180, 30
-    )
-
-    line = st.number_input(
-        "Total points line (Over/Under)",
-        min_value=0.0,
-        max_value=400.0,
-        value=220.5 if league == "NBA" else 145.5,
-        step=0.5
-    )
-
-    st.caption(
-        "Enter the total points line you want "
-        "to compare against the projection."
-    )
-
+    look = st.slider("History lookback (days)", 30, 730, 180, 30)
+    key = (league, str(target), look, home_factor, spread_sd)
     if st.button("Scan games", type="primary"):
-
-        st.session_state.pop("scan_results", None)
-
+        st.session_state.pop("scan", None)
         with st.spinner("Loading schedule and history..."):
-            hist = load(
-                target - timedelta(days=look),
-                target - timedelta(days=1)
-            )
+            hist = load(target-timedelta(days=look), target-timedelta(days=1))
             games = load(target, target)
-
         if hist.empty or games.empty:
             st.warning("No games or history returned.")
-            st.stop()
-
-        hist = hist[
-            hist.final &
-            hist.hs.notna() &
-            hist.as_.notna()
-        ].sort_values("time")
-
-        if hist.empty:
-            st.warning("No completed historical games.")
-            st.stop()
-
-        out = []
-
-        for _, g in games.iterrows():
-
-            if g.final:
-                continue
-
-            p, n, w = predict(hist, g.hid, g.aid)
-
-            hp, ap, total = predict_points(
-                hist, g.hid, g.aid
-            )
-
-            out.append({
-                "Home": g.home,
-                "Away": g.away,
-                "Home win %": round(100 * p, 1),
-                "Away win %": round(100 * (1 - p), 1),
-                "Projected home": hp,
-                "Projected away": ap,
-                "Projected total": total,
-                "H2H games": n,
-                "Home team H2H wins": w,
-                "Edge from 50%": round(abs(p - .5) * 100, 1),
-                "Status": g.status
-            })
-
-        st.session_state["scan_results"] = out
-        st.session_state["scan_key"] = (league, str(target), look)
-
-    key = (league, str(target), look)
-
-    if st.session_state.get("scan_key") == key:
-
-        out = st.session_state.get("scan_results", [])
-
-        if not out:
-            st.info("No upcoming games returned.")
-
         else:
-            df = pd.DataFrame(out)
-
-            differences = df["Projected total"].apply(
-                lambda x: total_lean(x, line)
-            )
-
-            df["Total line"] = line
-            df["Difference"] = differences.apply(
-                lambda x: x[0]
-            )
-            df["Total lean"] = differences.apply(
-                lambda x: x[1]
-            )
-
-            df = df.sort_values(
-                "Edge from 50%",
-                ascending=False
-            )
-
+            hist = completed(hist)
+            if hist.empty:
+                st.warning("No completed historical games.")
+            else:
+                rows = []
+                for g in games.itertuples(index=False):
+                    if g.final:
+                        continue
+                    hp, ap, total, p, hn, an = model(hist, g.hid, g.aid, g.neutral)
+                    rows.append({"Home": g.home, "Away": g.away,
+                        "Home win %": round(100*p, 1), "Away win %": round(100*(1-p), 1),
+                        "Projected home": hp, "Projected away": ap, "Projected total": total,
+                        "Margin": round(hp-ap, 1), "Home history": hn, "Away history": an,
+                        "Status": g.status, "Total line": 220.5 if league == "NBA" else 145.5})
+                st.session_state["scan"] = (key, rows)
+    saved = st.session_state.get("scan")
+    if saved and saved[0] == key:
+        if not saved[1]:
+            st.info("No upcoming games returned.")
+        else:
+            df = pd.DataFrame(saved[1])
+            st.subheader("Individual total lines")
+            st.caption("Replace the default lines with the actual line for each game.")
+            edited = st.data_editor(df, disabled=[c for c in df.columns if c != "Total line"],
+                hide_index=True, use_container_width=True, key="lines_"+str(key),
+                column_config={"Total line": st.column_config.NumberColumn(min_value=0, max_value=400, step=0.5, required=True)})
+            df = edited.copy()
+            df["Difference"] = (df["Projected total"]-df["Total line"]).round(1)
+            df["Total lean"] = df["Difference"].apply(lambda x: "OVER" if x>0 else "UNDER" if x<0 else "NO LEAN")
             st.subheader("Matchup predictions")
-
-            st.dataframe(
-                df,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.download_button(
-                "Download predictions",
-                df.to_csv(index=False),
-                "predictions.csv",
-                "text/csv"
-            )
-
-            st.subheader("Individual matchup")
-
-            matchups = [
-                f"{r['Home']} vs {r['Away']}"
-                for _, r in df.iterrows()
-            ]
-
-            selected = st.selectbox(
-                "Select matchup",
-                range(len(matchups)),
-                format_func=lambda i: matchups[i]
-            )
-
-            g = df.iloc[selected]
-
-            st.markdown(
-                f"### {g['Home']} vs {g['Away']}"
-            )
-
-            c1, c2, c3 = st.columns(3)
-
-            c1.metric(
-                "Home projected points",
-                g["Projected home"]
-            )
-
-            c2.metric(
-                "Away projected points",
-                g["Projected away"]
-            )
-
-            c3.metric(
-                "Projected total",
-                g["Projected total"]
-            )
-
-            c4, c5, c6 = st.columns(3)
-
-            c4.metric("Total line", line)
-
-            c5.metric(
-                "Difference",
-                f"{g['Difference']:+.1f}"
-            )
-
-            c6.metric("Model lean", g["Total lean"])
-
-            st.write(
-                f"Home win probability: "
-                f"{g['Home win %']}%"
-            )
-
-            st.write(
-                f"Away win probability: "
-                f"{g['Away win %']}%"
-            )
-
-            st.caption(
-                "The total lean compares the projected "
-                "score with the entered line. It does not "
-                "represent a calibrated probability."
-            )
-
-
-# BACKTEST
+            st.dataframe(df, hide_index=True, use_container_width=True)
+            st.download_button("Download predictions", df.to_csv(index=False), "predictions.csv", "text/csv")
+            i = st.selectbox("Individual matchup", range(len(df)), format_func=lambda i: f"{df.iloc[i]['Home']} vs {df.iloc[i]['Away']}")
+            g = df.iloc[i]
+            c1,c2,c3 = st.columns(3)
+            c1.metric("Home points", g["Projected home"])
+            c2.metric("Away points", g["Projected away"])
+            c3.metric("Total points", g["Projected total"])
+            st.write(f"Home win: {g['Home win %']}% | Away win: {g['Away win %']}%")
+            st.write(f"Total lean: {g['Total lean']} ({g['Difference']:+.1f} points)")
+            st.caption("Win probabilities are approximate and uncalibrated. A total lean is not a probability.")
 
 elif mode == "Backtest":
-
-    end = st.date_input(
-        "End date",
-        today - timedelta(days=1)
-    )
-
-    start = st.date_input(
-        "Start date",
-        end - timedelta(days=14)
-    )
-
-    warm = st.slider(
-        "Warm-up history (days)",
-        30, 365, 90, 30
-    )
-
-    st.caption(
-        "Walk-forward test: only games on earlier "
-        "dates are used. Same-day results are excluded."
-    )
-
+    end = st.date_input("End date", today-timedelta(days=1))
+    start = st.date_input("Start date", end-timedelta(days=14))
+    warm = st.slider("Warm-up history (days)", 30, 365, 90, 30)
+    st.caption("Walk-forward test: only earlier UTC dates are used; same-day results are excluded.")
     if st.button("Run backtest", type="primary"):
-
-        if start > end or (end - start).days > 90:
-            st.error("Choose a valid range of at most 91 days.")
+        if start > end or (end-start).days > 90 or end >= today:
+            st.error("Choose up to 91 days, ending before today.")
             st.stop()
-
-        data = load(
-            start - timedelta(days=warm),
-            end
-        )
-
+        data = load(start-timedelta(days=warm), end)
         if data.empty:
             st.warning("No data.")
             st.stop()
-
-        data = data[
-            data.final &
-            data.hs.notna() &
-            data.as_.notna()
-        ].sort_values("time")
-
+        data = completed(data)
         results = []
-
-        for _, g in data.iterrows():
-
-            if g.date < start.isoformat():
+        for g in data.itertuples(index=False):
+            if g.date < start.isoformat() or g.hs == g.as_:
                 continue
-
             hist = data[data.date < g.date]
-
             if len(hist) < 20:
                 continue
-
-            p, n, w = predict(hist, g.hid, g.aid)
-
-            hp, ap, total = predict_points(
-                hist, g.hid, g.aid
-            )
-
+            hp, ap, total, p, hn, an = model(hist, g.hid, g.aid, g.neutral)
             y = int(g.hs > g.as_)
-            actual_total = g.hs + g.as_
-
-            results.append({
-                "date": g.date,
-                "home": g.home,
-                "away": g.away,
-                "p_home": p,
-                "home_won": y,
-                "correct": int((p >= .5) == bool(y)),
-                "brier": (p - y) ** 2,
-                "projected_home": hp,
-                "projected_away": ap,
-                "projected_total": total,
-                "actual_total": actual_total,
-                "total_error": round(
-                    total - actual_total, 1
-                ),
-                "absolute_error": round(
-                    abs(total - actual_total), 1
-                )
-            })
-
-        if results:
-
+            results.append(dict(date=g.date, home=g.home, away=g.away,
+                p_home=p, home_won=y, correct=int((p>=.5)==bool(y)), brier=(p-y)**2,
+                projected_home=hp, projected_away=ap, projected_total=total,
+                actual_home=g.hs, actual_away=g.as_, actual_total=g.hs+g.as_,
+                home_error=hp-g.hs, away_error=ap-g.as_, total_error=total-g.hs-g.as_,
+                absolute_error=abs(total-g.hs-g.as_), home_history=hn, away_history=an))
+        if not results:
+            st.warning("Insufficient completed games.")
+        else:
             df = pd.DataFrame(results)
-
-            a, b, c, d = st.columns(4)
-
+            a,b,c,d = st.columns(4)
             a.metric("Games", len(df))
             b.metric("Win accuracy", f"{df.correct.mean():.1%}")
             c.metric("Brier score", f"{df.brier.mean():.3f}")
-            d.metric(
-                "Total points MAE",
-                f"{df.absolute_error.mean():.2f}"
-            )
-
-            st.caption(
-                "MAE is the average absolute error in "
-                "projected total points. Lower is better."
-            )
-
+            d.metric("Total MAE", f"{df.absolute_error.mean():.2f}")
+            st.write("Home points MAE:", round(df.home_error.abs().mean(), 2))
+            st.write("Away points MAE:", round(df.away_error.abs().mean(), 2))
+            st.write("Home scoring bias:", round(df.home_error.mean(), 2))
+            st.write("Away scoring bias:", round(df.away_error.mean(), 2))
+            st.write("Predicted home favorites:", f"{(df.p_home>=.5).mean():.1%}")
+            st.write("Actual home wins:", f"{df.home_won.mean():.1%}")
+            st.caption("Lower Brier score and MAE are better. Positive scoring bias means overprediction.")
             st.dataframe(df, use_container_width=True)
-
-            st.download_button(
-                "Export backtest",
-                df.to_csv(index=False),
-                "backtest.csv",
-                "text/csv"
-            )
-
-        else:
-            st.warning("Insufficient completed games.")
-
-
-# DATA EXPLORER
+            st.download_button("Export backtest", df.to_csv(index=False), "backtest.csv", "text/csv")
 
 else:
-
-    end = st.date_input(
-        "End date",
-        today - timedelta(days=1)
-    )
-
-    start = st.date_input(
-        "Start date",
-        end - timedelta(days=7)
-    )
-
+    end = st.date_input("End date", today-timedelta(days=1))
+    start = st.date_input("Start date", end-timedelta(days=7))
     if st.button("Load results"):
-
-        if start > end or (end - start).days > 90:
+        if start > end or (end-start).days > 90:
             st.error("Choose a valid range of at most 91 days.")
             st.stop()
-
         df = load(start, end)
-
         if df.empty:
             st.info("No results.")
             st.stop()
-
-        df["total_points"] = df["hs"] + df["as_"]
-
+        df["total_points"] = df.hs+df.as_
         st.dataframe(df, use_container_width=True)
-
-        st.download_button(
-            "Export CSV",
-            df.to_csv(index=False),
-            "games.csv",
-            "text/csv"
-        )
-
+        st.download_button("Export CSV", df.to_csv(index=False), "games.csv", "text/csv")
         teams = sorted(set(df.home) | set(df.away))
-
         t1 = st.selectbox("Team 1", teams)
-
-        t2 = st.selectbox(
-            "Team 2",
-            teams,
-            index=min(1, len(teams) - 1)
-        )
-
-        hh = df[
-            df.final &
-            (
-                ((df.home == t1) & (df.away == t2)) |
-                ((df.home == t2) & (df.away == t1))
-            )
-        ]
-
-        st.write(
-            f"{len(hh)} completed meetings "
-            "in selected range"
-        )
-
+        t2 = st.selectbox("Team 2", teams, index=min(1,len(teams)-1))
+        hh = df[df.final & (((df.home==t1)&(df.away==t2)) | ((df.home==t2)&(df.away==t1)))]
+        st.write(f"{len(hh)} completed meetings in selected range")
         st.dataframe(hh, use_container_width=True)
-
-
-st.caption(
-    "Basketball Matchup Lab. "
-    "Model: recent scoring, defensive averages, "
-    "shrunk win rates and head-to-head counts. "
-    "No injuries, pace adjustments or live odds. "
-    "Historical records do not guarantee future outcomes."
-)
+st.caption("Model uses recent scoring, defense and venue splits. No injury or roster adjustments. Historical results do not guarantee future outcomes.")
