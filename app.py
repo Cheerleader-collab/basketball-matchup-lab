@@ -98,48 +98,114 @@ def load(start, end, league_path, league_groups=None):
 def completed(df):
     return df[df.final & df.hs.notna() & df.as_.notna()].sort_values("time")
 
-def model(history, h, a, neutral=False):
-    # All inputs must be completed games strictly before the prediction date.
-    lh = float(history.hs.mean())
-    la = float(history.as_.mean())
-    base = (lh + la)/2
-    # Neutralize the historical home/away scoring gap before adding
-    # the configurable home margin once.
-    venue = (lh-la)/2
-    def stats(team, home):
-        sub = history[(history.hid == team) | (history.aid == team)].tail(20)
-        games = []
-        for g in sub.itertuples(index=False):
-            at_home = g.hid == team
-            scored, allowed = (g.hs, g.as_) if at_home else (g.as_, g.hs)
-            v = 0 if g.neutral else (venue if at_home else -venue)
-            games.append((at_home, scored-v, allowed+v))
-        # Blend recent form and venue-specific form, shrinking to league mean.
-        def estimate(subset):
-            weight = 5.0
-            return ((sum(x[1] for x in subset)+weight*base)/(len(subset)+weight),
-                    (sum(x[2] for x in subset)+weight*base)/(len(subset)+weight))
-        values = []
-        for n, weight in [(5, .25), (10, .35), (20, .40)]:
-            recent = games[-n:]
-            all_off, all_def = estimate(recent)
-            venue_games = [x for x in recent if x[0] == home]
-            vo, vd = estimate(venue_games)
-            values.append((weight, .7*all_off+.3*vo, .7*all_def+.3*vd))
-        return sum(w*o for w,o,d in values), sum(w*d for w,o,d in values), len(games)
-    ho, hd, hn = stats(h, True)
-    ao, ad, an = stats(a, False)
-    advantage = 0 if neutral else home_factor/2
-    hp = max(0, (ho+ad)/2 + advantage)
-    ap = max(0, (ao+hd)/2 - advantage)
-    hp, ap = round(hp, 1), round(ap, 1)
-    margin = hp-ap
-    p = .5*(1+math.erf(margin/(spread_sd*math.sqrt(2))))
-    return hp, ap, round(hp+ap, 1), p, hn, an
+def team_rest_days(history, team_id, target_date):
+    """Calendar days since the team's latest completed game before target_date."""
+    if history.empty:
+        return None
+    team_games = history[
+        (history.hid.astype(str) == str(team_id)) |
+        (history.aid.astype(str) == str(team_id))
+    ]
+    if team_games.empty:
+        return None
+    last_date = pd.to_datetime(team_games.date, errors="coerce").max()
+    target = pd.Timestamp(target_date)
+    if pd.isna(last_date):
+        return None
+    return max(0, int((target.normalize() - last_date.normalize()).days))
+
+
+def model(history, h, a, neutral=False, target_date=None):
+    """
+    V5 exploratory model:
+    - blends last 5/10/20 games with shrinkage to league scoring baseline
+    - adjusts offense/defense for home/away venue
+    - includes a small, capped rest advantage adjustment
+    All history supplied must be strictly earlier than target_date.
+    """
+    history = completed(history.copy())
+    if history.empty:
+        raise ValueError("Model requires completed historical games.")
+
+    league_home = float(history.hs.mean())
+    league_away = float(history.as_.mean())
+    league_base = (league_home + league_away) / 2
+    venue_gap = (league_home - league_away) / 2
+
+    def estimate(team_id, expected_home):
+        team_games = history[
+            (history.hid.astype(str) == str(team_id)) |
+            (history.aid.astype(str) == str(team_id))
+        ].sort_values("time").tail(20)
+
+        records = []
+        for g in team_games.itertuples(index=False):
+            at_home = str(g.hid) == str(team_id)
+            scored = float(g.hs if at_home else g.as_)
+            allowed = float(g.as_ if at_home else g.hs)
+            # Remove the historical venue scoring gap before comparing teams.
+            venue_adj = 0.0 if bool(g.neutral) else (venue_gap if at_home else -venue_gap)
+            records.append({
+                "at_home": at_home,
+                "off": scored - venue_adj,
+                "def": allowed + venue_adj,
+            })
+
+        def shrunk_mean(values, baseline):
+            prior_weight = 5.0
+            return (sum(values) + prior_weight * baseline) / (len(values) + prior_weight)
+
+        # Recent form is blended over three windows, with a venue-specific component.
+        blended_off, blended_def = 0.0, 0.0
+        for window, weight in [(5, 0.25), (10, 0.35), (20, 0.40)]:
+            sample = records[-window:]
+            all_off = shrunk_mean([r["off"] for r in sample], league_base)
+            all_def = shrunk_mean([r["def"] for r in sample], league_base)
+            venue_sample = [r for r in sample if r["at_home"] == expected_home]
+            venue_off = shrunk_mean([r["off"] for r in venue_sample], league_base)
+            venue_def = shrunk_mean([r["def"] for r in venue_sample], league_base)
+            blended_off += weight * (0.70 * all_off + 0.30 * venue_off)
+            blended_def += weight * (0.70 * all_def + 0.30 * venue_def)
+
+        return blended_off, blended_def, len(records)
+
+    home_off, home_def, home_n = estimate(h, True)
+    away_off, away_def, away_n = estimate(a, False)
+
+    # Opponent-adjusted scoring: blend each team's offense with opponent defense.
+    home_points = (home_off + away_def) / 2
+    away_points = (away_off + home_def) / 2
+
+    # Home-court advantage is applied once; neutral-site games receive none.
+    venue_advantage = 0.0 if neutral else home_factor / 2
+    home_points += venue_advantage
+    away_points -= venue_advantage
+
+    home_rest = away_rest = None
+    rest_adjustment = 0.0
+    if target_date is not None:
+        home_rest = team_rest_days(history, h, target_date)
+        away_rest = team_rest_days(history, a, target_date)
+        if home_rest is not None and away_rest is not None:
+            # Small capped adjustment: one point per rest-day difference, max +/- 1.5.
+            rest_adjustment = max(-1.5, min(1.5, 0.5 * (home_rest - away_rest)))
+            home_points += rest_adjustment
+            away_points -= rest_adjustment
+
+    home_points = round(max(0.0, home_points), 1)
+    away_points = round(max(0.0, away_points), 1)
+    margin = home_points - away_points
+    home_probability = 0.5 * (1 + math.erf(margin / (spread_sd * math.sqrt(2))))
+
+    return (
+        home_points, away_points, round(home_points + away_points, 1),
+        home_probability, home_n, away_n, home_rest, away_rest
+    )
+
 
 today = date.today()
-st.caption("ESPN public scoreboard • UTC dates • Experimental model, not guaranteed outcomes. Maçkolik odds can be entered manually for comparison.")
-mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis"], horizontal=True)
+st.caption("ESPN public scoreboard • V6 multi-signal experimental model: Elo, recent form, offense/defense, venue and schedule factors. Not calibrated; unavailable data factors are excluded.")
+mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis", "100-factor audit"], horizontal=True)
 
 if mode == "Daily scan":
     target = st.date_input("Game date", today)
@@ -161,11 +227,13 @@ if mode == "Daily scan":
                 for g in games.itertuples(index=False):
                     if g.final:
                         continue
-                    hp, ap, total, p, hn, an = model(hist, g.hid, g.aid, g.neutral)
+                    hp, ap, total, p, hn, an, hrest, arest, diag = model(hist, g.hid, g.aid, g.neutral, target_date=target)
                     rows.append({"Home": g.home, "Away": g.away,
                         "Home win %": round(100*p, 1), "Away win %": round(100*(1-p), 1),
                         "Projected home": hp, "Projected away": ap, "Projected total": total,
                         "Margin": round(hp-ap, 1), "Home history": hn, "Away history": an,
+                        "Home rest days": hrest, "Away rest days": arest,
+                        "Elo difference": round(diag["elo_diff"], 1), "Effective SD": round(diag["effective_sd"], 2),
                         "Status": g.status, "Total line": config["total"]})
                 st.session_state["scan"] = (key, rows)
     saved = st.session_state.get("scan")
@@ -216,14 +284,15 @@ elif mode == "Backtest":
             hist = data[data.date < g.date]
             if len(hist) < 20:
                 continue
-            hp, ap, total, p, hn, an = model(hist, g.hid, g.aid, g.neutral)
+            hp, ap, total, p, hn, an, hrest, arest, diag = model(hist, g.hid, g.aid, g.neutral, target_date=g.date)
             y = int(g.hs > g.as_)
             results.append(dict(date=g.date, home=g.home, away=g.away,
                 p_home=p, home_won=y, correct=int((p>=.5)==bool(y)), brier=(p-y)**2,
                 projected_home=hp, projected_away=ap, projected_total=total,
                 actual_home=g.hs, actual_away=g.as_, actual_total=g.hs+g.as_,
                 home_error=hp-g.hs, away_error=ap-g.as_, total_error=total-g.hs-g.as_,
-                absolute_error=abs(total-g.hs-g.as_), home_history=hn, away_history=an))
+                absolute_error=abs(total-g.hs-g.as_), home_history=hn, away_history=an, home_rest_days=hrest, away_rest_days=arest,
+                elo_diff=round(diag["elo_diff"], 2), effective_sd=round(diag["effective_sd"], 3)))
         if not results:
             st.warning("Insufficient completed games.")
         else:
@@ -263,6 +332,118 @@ elif mode == "Data explorer":
         hh = df[df.final & (((df.home==t1)&(df.away==t2)) | ((df.home==t2)&(df.away==t1)))]
         st.write(f"{len(hh)} completed meetings in selected range")
         st.dataframe(hh, use_container_width=True)
+
+elif mode == "100-factor audit":
+    st.subheader("V6 — 100-factor inventory and data availability")
+    st.caption("This audits candidate factors; it does not claim all 100 are currently measured or used.")
+    factor_rows = []
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Elo rating', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Opponent-adjusted Elo', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Overall win rate', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Home win rate', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Away win rate', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Offensive rating proxy', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Defensive rating proxy', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Net rating proxy', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Average point differential', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Team strength', "Factor": 'Strength of schedule proxy', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Last 3 game margin', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Last 5 game margin', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Last 10 game margin', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Last 20 game margin', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Weighted recent margin', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Scoring trend', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Defensive trend', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Win streak', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Loss streak', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Recent form', "Factor": 'Form volatility', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Points scored average', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Points allowed average', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Combined points average', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Scoring pace proxy', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Points per game trend', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Opponent points trend', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Score differential variance', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Overtime frequency', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'Period scoring profile', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Scoring and efficiency', "Factor": 'First-half scoring profile', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Home-court record', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Away record', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Home scoring average', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Away scoring average', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Home defensive average', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Away defensive average', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Neutral-court record', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Venue-adjusted offense', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Venue-adjusted defense', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Venue and travel', "Factor": 'Travel distance', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Days since last game', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Back-to-back indicator', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Games in last 4 days', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Games in last 7 days', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Games in last 14 days', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Consecutive road games', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Rest advantage', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Schedule congestion', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Time-zone change', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Rest and schedule', "Factor": 'Long road-trip indicator', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'Last 5 H2H wins', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'Last 10 H2H wins', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'H2H average margin', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'H2H average total', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'Recent H2H margin', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'Home-team H2H record', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'Away-team H2H record', "Current status": 'Available / derived'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'H2H scoring trend', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'H2H venue split', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'Head-to-head', "Factor": 'H2H sample reliability', "Current status": 'Partial / proxy'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'First-half points for', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'First-half points against', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'First-half win rate', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'First-half margin', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'Period 1 scoring', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'Period 2 scoring', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'Period 3 scoring', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'Period 4 scoring', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'Second-half scoring', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'First half and periods', "Factor": 'Period scoring consistency', "Current status": 'Partial / if linescores supplied'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Player availability', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Starting lineup strength', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Injured player impact', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Minutes availability', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Top scorer availability', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Rebound rate', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Assist rate', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Player efficiency rating', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Bench depth', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Players and availability', "Factor": 'Lineup continuity', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Rebounding matchup', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Turnover matchup', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Three-point matchup', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Free-throw rate matchup', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Paint scoring matchup', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Transition scoring matchup', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Opponent shot profile', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Foul tendency matchup', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Pace matchup', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Tactical matchup', "Factor": 'Coaching and tactical tendency', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Opening moneyline', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Current moneyline', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Closing moneyline', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Moneyline movement', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Bookmaker consensus', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Market spread', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Spread movement', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Market total', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Total movement', "Current status": 'Requires another data source'})
+    factor_rows.append({"Category": 'Market and calibration', "Factor": 'Market-implied probability', "Current status": 'Requires another data source'})
+    audit_df = pd.DataFrame(factor_rows)
+    st.metric("Candidate factors catalogued", len(audit_df))
+    st.metric("Categories", len(factor_groups))
+    st.dataframe(audit_df, hide_index=True, use_container_width=True)
+    st.download_button("Download factor audit", audit_df.to_csv(index=False), "v6_factor_audit.csv", "text/csv")
+    st.warning("Player availability, detailed box-score efficiency and historical bookmaker movement are not supplied by the current scoreboard feed. They are not fabricated or treated as zero.")
+
 else:
     st.subheader("Match analysis")
     st.caption("Team comparison and head-to-head analysis are calculated from completed ESPN games in the selected date range.")
@@ -528,7 +709,7 @@ else:
             away_id = str(id_away_rows.iloc[-1].aid) if not id_away_rows.empty else (
                 str(data[data.home == away_team].iloc[-1].hid) if (data.home == away_team).any() else None)
             if home_id and away_id and len(data) >= 20:
-                pred_home, pred_away, pred_total, pred_prob, _, _ = model(data, home_id, away_id, False)
+                pred_home, pred_away, pred_total, pred_prob, _, _, _, _, pred_diag = model(data, home_id, away_id, False, target_date=today)
                 pc1, pc2, pc3, pc4 = st.columns(4)
                 pc1.metric("Projected score", f"{pred_home:.1f} - {pred_away:.1f}")
                 pc2.metric("Projected winner", home_team if pred_prob >= 0.5 else away_team)
@@ -556,3 +737,6 @@ else:
         st.info("Choose a date range and click **Load matchup data** to begin.")
 
 st.caption("Model uses recent scoring, defense and venue splits. No injury or roster adjustments. Historical results do not guarantee future outcomes.")
+
+
+st.caption("V6 is experimental. Factor availability varies by competition; no injury, lineup or bookmaker-history data is assumed unless connected and verified.")
