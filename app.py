@@ -12,8 +12,6 @@ LEAGUES = {
     "NCAA Men Division I": {"path": "mens-college-basketball", "groups": 50, "home": 2.0, "sd": 11.0, "total": 145.5},
     "NCAA Women Division I": {"path": "womens-college-basketball", "groups": 50, "home": 2.0, "sd": 11.0, "total": 135.5},
     "WNBA": {"path": "wnba", "groups": None, "home": 2.0, "sd": 11.0, "total": 160.5},
-    "FIBA International": {"path": "fiba", "groups": None, "home": 1.0, "sd": 12.0, "total": 150.5},
-    "Australia - NBL": {"path": "nbl", "groups": None, "home": 2.0, "sd": 11.0, "total": 170.5},
     "Men's Olympics": {"path": "mens-olympics-basketball", "groups": None, "home": 0.0, "sd": 12.0, "total": 150.5},
     "Women's Olympics": {"path": "womens-olympics-basketball", "groups": None, "home": 0.0, "sd": 11.0, "total": 140.5},
 }
@@ -27,7 +25,8 @@ spread_sd = st.sidebar.slider("Margin uncertainty (standard deviation)", 6.0, 22
 st.sidebar.caption("Parameters are starting assumptions, not fitted estimates.")
 st.sidebar.info(
     "Not yet connected: China CBA, South Korea KBL, Japan B.League, "
-    "Argentina Liga Nacional, Brazil NBB, and European domestic leagues. "
+    "Argentina Liga Nacional, Brazil NBB, FIBA competitions, Australia NBL, "
+    "and European domestic leagues. "
     "These need a verified schedule/results provider; no unverified ESPN league "
     "codes are being used."
 )
@@ -116,7 +115,8 @@ def load(start, end, league_path, league_groups=None):
     if errors:
         st.warning(
             f"{len(errors)} of {total} daily ESPN requests failed. "
-            "Some games may be missing. Failed dates: " + ", ".join(errors[:12])
+            "Results are incomplete and should not be treated as a full backtest. "
+            "Failed dates: " + ", ".join(errors[:12])
         )
     if not rows:
         return pd.DataFrame()
@@ -214,54 +214,76 @@ def expanding_probability_calibration(raw_probabilities, outcomes, dates, min_hi
 
 
 def opponent_adjusted_ratings(history, as_of=None, half_life_days=90):
-    """Estimate team offense/defense strengths from prior games only.
-
-    Iterative, regularized ratings are centered on the selected league's scoring
-    environment. Recent games receive exponentially greater weight.
-    """
+    """Fast, regularized opponent ratings using completed games before as_of."""
     data = completed(history.copy())
     if data.empty:
         return {}
+
     dates = pd.to_datetime(data["date"], errors="coerce")
     if as_of is not None:
         cutoff = pd.Timestamp(as_of).normalize()
-        data = data[dates < cutoff].copy()
-        dates = pd.to_datetime(data["date"], errors="coerce")
+        data = data.loc[dates < cutoff].copy()
     if data.empty:
         return {}
 
+    dates = pd.to_datetime(data["date"], errors="coerce")
     end_day = dates.max()
     age = (end_day - dates).dt.days.clip(lower=0)
-    weights = (0.5 ** (age / float(half_life_days))).astype(float)
-    base_home = float(data.hs.mean())
-    base_away = float(data.as_.mean())
-    teams = sorted(set(data.hid.astype(str)) | set(data.aid.astype(str)))
+    weights = (0.5 ** (age / float(half_life_days))).to_numpy(dtype=float)
+
+    base_home = float(data["hs"].mean())
+    base_away = float(data["as_"].mean())
+
+    # Long format: one row for each team's performance in each game.
+    home_rows = pd.DataFrame({
+        "team": data["hid"].astype(str).to_numpy(),
+        "opponent": data["aid"].astype(str).to_numpy(),
+        "scored": data["hs"].astype(float).to_numpy(),
+        "allowed": data["as_"].astype(float).to_numpy(),
+        "base_for": base_home,
+        "base_against": base_away,
+        "weight": weights,
+    })
+    away_rows = pd.DataFrame({
+        "team": data["aid"].astype(str).to_numpy(),
+        "opponent": data["hid"].astype(str).to_numpy(),
+        "scored": data["as_"].astype(float).to_numpy(),
+        "allowed": data["hs"].astype(float).to_numpy(),
+        "base_for": base_away,
+        "base_against": base_home,
+        "weight": weights,
+    })
+    long = pd.concat([home_rows, away_rows], ignore_index=True)
+    teams = sorted(set(long["team"]) | set(long["opponent"]))
     offense = {team: 0.0 for team in teams}
     defense = {team: 0.0 for team in teams}
+    prior = 6.0
 
-    # Each iteration removes the estimated quality of the opposing defense
-    # from observed scoring and estimates defense against opposing offense.
+    # Vectorized updates replace the previous teams × games nested Python loop.
     for _ in range(12):
+        opponent_off = long["opponent"].map(offense).fillna(0.0).to_numpy()
+        opponent_def = long["opponent"].map(defense).fillna(0.0).to_numpy()
+        off_residual = long["scored"].to_numpy() - long["base_for"].to_numpy() - opponent_def
+        def_residual = long["base_against"].to_numpy() + opponent_off - long["allowed"].to_numpy()
+        w = long["weight"].to_numpy()
+
+        work = pd.DataFrame({
+            "team": long["team"].to_numpy(),
+            "off_num": w * off_residual,
+            "def_num": w * def_residual,
+            "den": w,
+        })
+        grouped = work.groupby("team", sort=False)[["off_num", "def_num", "den"]].sum()
         new_off, new_def = {}, {}
         for team in teams:
-            off_num = off_den = def_num = def_den = 0.0
-            for idx, game in enumerate(data.itertuples(index=False)):
-                w = float(weights.iloc[idx])
-                home_id, away_id = str(game.hid), str(game.aid)
-                if team == home_id:
-                    off_num += w * (float(game.hs) - base_home - defense[away_id])
-                    off_den += w
-                    def_num += w * (base_away + offense[away_id] - float(game.as_))
-                    def_den += w
-                elif team == away_id:
-                    off_num += w * (float(game.as_) - base_away - defense[home_id])
-                    off_den += w
-                    def_num += w * (base_home + offense[home_id] - float(game.hs))
-                    def_den += w
-            # Prior strength of zero points, equivalent to several average games.
-            prior = 6.0
-            new_off[team] = off_num / (off_den + prior) if off_den else 0.0
-            new_def[team] = def_num / (def_den + prior) if def_den else 0.0
+            if team in grouped.index:
+                row = grouped.loc[team]
+                denom = float(row["den"]) + prior
+                new_off[team] = float(row["off_num"]) / denom
+                new_def[team] = float(row["def_num"]) / denom
+            else:
+                new_off[team] = 0.0
+                new_def[team] = 0.0
         offense, defense = new_off, new_def
 
     return {team: {"off": offense[team], "def": defense[team]} for team in teams}
@@ -482,40 +504,43 @@ elif mode == "Backtest":
             st.stop()
         data = completed(data)
         results = []
-        # Use a lightweight empty rating map in this walk-forward loop. The
-        # iterative opponent-rating routine is prohibitively expensive when
-        # recalculated over many dates and hundreds of NCAA teams.
         rating_cache = {}
+        skipped = {"insufficient_history": 0, "model_error": 0}
+        # Build out-of-sample predictions throughout warm-up AND test periods.
+        # Warm-up predictions become calibration training examples for later dates.
         candidate_games = [
             g for g in data.itertuples(index=False)
-            if g.date >= start.isoformat() and g.hs != g.as_
+            if pd.notna(g.hs) and pd.notna(g.as_) and g.hs != g.as_
         ]
+        test_candidate_count = sum(g.date >= start.isoformat() for g in candidate_games)
         progress = st.progress(0)
         progress_text = st.empty()
         total_candidates = max(1, len(candidate_games))
         for game_number, g in enumerate(candidate_games, start=1):
             hist = data[data.date < g.date]
             if len(hist) < 20:
+                skipped["insufficient_history"] += 1
+                progress.progress(game_number / total_candidates)
+                progress_text.caption(
+                    f"Evaluating game {game_number}/{total_candidates} "
+                    f"({len(results)} predictions; {sum(skipped.values())} skipped)"
+                )
                 continue
-            # Skip the nested iterative opponent-rating routine in the backtest.
-            # On large leagues (especially NCAA), recalculating it for every
-            # date can keep the app busy for a long time without producing output.
-            # The model still uses team history, venue adjustments and rest.
+            # Build the opponent ratings once per date from strictly earlier games.
             if g.date not in rating_cache:
-                rating_cache[g.date] = {}
-            # A league can have 20 historical games overall while one team is new
-            # to the selected window. Skip that fixture rather than aborting the run.
+                rating_cache[g.date] = opponent_adjusted_ratings(hist, as_of=g.date)
             try:
                 hp, ap, total, p, hn, an, hrest, arest = model(
                     hist, g.hid, g.aid, g.neutral,
                     target_date=g.date,
                     opponent_ratings=rating_cache[g.date]
                 )
-            except ValueError:
+            except (ValueError, KeyError, TypeError, ZeroDivisionError):
+                skipped["model_error"] += 1
                 progress.progress(game_number / total_candidates)
                 progress_text.caption(
                     f"Evaluating game {game_number}/{total_candidates} "
-                    f"({len(results)} predictions completed)"
+                    f"({len(results)} predictions; {sum(skipped.values())} skipped)"
                 )
                 continue
             y = int(g.hs > g.as_)
@@ -536,15 +561,22 @@ elif mode == "Backtest":
         if not results:
             st.warning("Insufficient completed games.")
         else:
-            df = pd.DataFrame(results).sort_values("date").reset_index(drop=True)
+            all_predictions = pd.DataFrame(results).sort_values("date").reset_index(drop=True)
             calibrated, calibration_method = expanding_probability_calibration(
-                df["p_home_raw"].tolist(),
-                df["home_won"].tolist(),
-                df["date"].tolist(),
+                all_predictions["p_home_raw"].tolist(),
+                all_predictions["home_won"].tolist(),
+                all_predictions["date"].tolist(),
                 min_history=60
             )
-            df["p_home"] = calibrated
-            df["calibration_method"] = calibration_method
+            all_predictions["p_home"] = calibrated
+            all_predictions["calibration_method"] = calibration_method
+            # Score only the requested test window; warm-up rows train calibration only.
+            df = all_predictions[
+                all_predictions["date"] >= start.isoformat()
+            ].copy().reset_index(drop=True)
+            if df.empty:
+                st.warning("No test-window games could be evaluated after the warm-up period.")
+                st.stop()
 
             # Score raw and walk-forward-calibrated probabilities independently.
             df["raw_correct"] = ((df["p_home_raw"] >= 0.5) == df["home_won"].astype(bool)).astype(int)
@@ -592,6 +624,15 @@ elif mode == "Backtest":
                     f"Calibration was applied to {calibrated_games} of {len(df)} games. "
                     f"The first {raw_games} games remained raw during warm-up."
                 )
+            st.markdown("### Backtest coverage")
+            coverage = len(df) / max(1, test_candidate_count)
+            warmup_predictions = int((all_predictions["date"] < start.isoformat()).sum())
+            st.write(f"Test-window completed games considered: **{test_candidate_count}**")
+            st.write(f"Test-window games successfully evaluated: **{len(df)}** ({coverage:.1%})")
+            st.write(f"Warm-up out-of-sample predictions available for calibration: **{warmup_predictions}**")
+            st.write(f"Skipped games across warm-up and test: **{sum(skipped.values())}**")
+            st.write(f"Skipped for insufficient prior history: **{skipped['insufficient_history']}**")
+            st.write(f"Skipped after model/data errors: **{skipped['model_error']}**")
             st.write("Home points MAE:", round(df.home_error.abs().mean(), 2))
             st.write("Away points MAE:", round(df.away_error.abs().mean(), 2))
             st.write("Home scoring bias:", round(df.home_error.mean(), 2))
@@ -602,7 +643,8 @@ elif mode == "Backtest":
             st.write("Walk-forward calibrated log loss:", round(calibrated_log_loss, 4))
             st.write(
                 "Calibration rule:",
-                "A game is calibrated only when at least 60 completed games from strictly earlier dates are available. "
+                "Warm-up games are first predicted using earlier games only, then their outcomes can train calibration "
+                "for later dates. A game is calibrated only when at least 60 earlier out-of-sample predictions exist. "
                 "Games on the same date never train one another."
             )
             calibration = df.copy()
@@ -652,7 +694,8 @@ elif mode == "Backtest":
             st.caption(
                 "Walk-forward calibration is date-batched: each game can use only completed games from strictly earlier dates. "
                 "Same-date outcomes never train one another. Raw and calibrated metrics are both reported; "
-                "if no game has 60 earlier games available, the calibrated column will equal the raw column. "
+                "warm-up predictions train calibration for later test dates; if fewer than 60 earlier predictions "
+                "exist, the calibrated probability remains raw. "
                 "Lower Brier score, log loss and MAE are better. This remains experimental."
             )
             st.dataframe(df, width="stretch")
@@ -787,7 +830,7 @@ elif mode == "100-factor audit":
     st.metric("Candidate factors catalogued", len(audit_df))
     st.metric("Categories", int(audit_df["Category"].nunique()))
     st.dataframe(audit_df, hide_index=True, width="stretch")
-    st.download_button("Download factor audit", audit_df.to_csv(index=False), "v6_factor_audit.csv", "text/csv")
+    st.download_button("Download factor audit", audit_df.to_csv(index=False), "v10_factor_audit.csv", "text/csv")
     st.warning("Player availability, detailed box-score efficiency and historical bookmaker movement are not supplied by the current scoreboard feed. They are not fabricated or treated as zero.")
 
 else:
