@@ -227,7 +227,13 @@ if mode == "Daily scan":
                 for g in games.itertuples(index=False):
                     if g.final:
                         continue
-                    hp, ap, total, p, hn, an, hrest, arest, diag = model(hist, g.hid, g.aid, g.neutral, target_date=target)
+                    # Some teams may have no completed game in the selected lookback.
+                    try:
+                        hp, ap, total, p, hn, an, hrest, arest, diag = model(
+                            hist, g.hid, g.aid, g.neutral, target_date=target
+                        )
+                    except ValueError:
+                        continue
                     rows.append({"Home": g.home, "Away": g.away,
                         "Home win %": round(100*p, 1), "Away win %": round(100*(1-p), 1),
                         "Projected home": hp, "Projected away": ap, "Projected total": total,
@@ -284,7 +290,14 @@ elif mode == "Backtest":
             hist = data[data.date < g.date]
             if len(hist) < 20:
                 continue
-            hp, ap, total, p, hn, an, hrest, arest, diag = model(hist, g.hid, g.aid, g.neutral, target_date=g.date)
+            # A league can have 20 historical games overall while one team is new
+            # to the selected window. Skip that fixture rather than aborting the run.
+            try:
+                hp, ap, total, p, hn, an, hrest, arest, diag = model(
+                    hist, g.hid, g.aid, g.neutral, target_date=g.date
+                )
+            except ValueError:
+                continue
             y = int(g.hs > g.as_)
             results.append(dict(date=g.date, home=g.home, away=g.away,
                 p_home=p, home_won=y, correct=int((p>=.5)==bool(y)), brier=(p-y)**2,
