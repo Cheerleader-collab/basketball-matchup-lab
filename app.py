@@ -6,18 +6,37 @@ from datetime import date, timedelta
 
 st.set_page_config(page_title="Basketball Matchup Lab", layout="wide")
 st.title("🏀 Basketball Matchup Lab")
-league = st.sidebar.selectbox("League", ["NBA", "NCAA Men Division I"])
-path = "nba" if league == "NBA" else "mens-college-basketball"
-home_factor = st.sidebar.slider("Home-court margin adjustment (points)", 0.0, 6.0, 2.0, 0.5)
-spread_sd = st.sidebar.slider("Margin uncertainty (standard deviation)", 6.0, 22.0, 12.0 if league == "NBA" else 11.0, 0.5)
+LEAGUES = {
+    "NBA": {"path": "nba", "groups": None, "home": 2.0, "sd": 12.0, "total": 220.5},
+    "NCAA Men Division I": {"path": "mens-college-basketball", "groups": 50, "home": 2.0, "sd": 11.0, "total": 145.5},
+    "NCAA Women Division I": {"path": "womens-college-basketball", "groups": 50, "home": 2.0, "sd": 11.0, "total": 135.5},
+    "WNBA": {"path": "wnba", "groups": None, "home": 2.0, "sd": 11.0, "total": 160.5},
+    "FIBA International": {"path": "fiba", "groups": None, "home": 1.0, "sd": 12.0, "total": 150.5},
+    "Australia - NBL": {"path": "nbl", "groups": None, "home": 2.0, "sd": 11.0, "total": 170.5},
+    "Men's Olympics": {"path": "mens-olympics-basketball", "groups": None, "home": 0.0, "sd": 12.0, "total": 150.5},
+    "Women's Olympics": {"path": "womens-olympics-basketball", "groups": None, "home": 0.0, "sd": 11.0, "total": 140.5},
+}
+
+league = st.sidebar.selectbox("League", list(LEAGUES.keys()))
+config = LEAGUES[league]
+path = config["path"]
+groups = config["groups"]
+home_factor = st.sidebar.slider("Home-court margin adjustment (points)", 0.0, 6.0, config["home"], 0.5)
+spread_sd = st.sidebar.slider("Margin uncertainty (standard deviation)", 6.0, 22.0, config["sd"], 0.5)
 st.sidebar.caption("Parameters are starting assumptions, not fitted estimates.")
+st.sidebar.info(
+    "Not yet connected: China CBA, South Korea KBL, Japan B.League, "
+    "Argentina Liga Nacional, Brazil NBB, and European domestic leagues. "
+    "These need a verified schedule/results provider; no unverified ESPN league "
+    "codes are being used."
+)
 
 @st.cache_data(ttl=900, show_spinner=False)
-def fetch(day, league_path):
+def fetch(day, league_path, league_groups=None):
     url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/{league_path}/scoreboard"
     params = {"dates": day.replace("-", ""), "limit": 500 if league_path != "nba" else 100}
-    if league_path != "nba":
-        params["groups"] = 50
+    if league_groups is not None:
+        params["groups"] = league_groups
     r = requests.get(url, params=params, timeout=20)
     r.raise_for_status()
     rows = []
@@ -43,14 +62,14 @@ def fetch(day, league_path):
             neutral=bool(c.get("neutralSite", False))))
     return rows
 
-def load(start, end):
+def load(start, end, league_path, league_groups=None):
     rows, errors = [], []
     d = start
     bar = st.progress(0)
     n = (end-start).days+1
     while d <= end:
         try:
-            rows.extend(fetch(d.isoformat(), path))
+            rows.extend(fetch(d.isoformat(), league_path, league_groups))
         except Exception:
             errors.append(str(d))
         bar.progress(((d-start).days+1)/n)
@@ -105,7 +124,7 @@ def model(history, h, a, neutral=False):
     return hp, ap, round(hp+ap, 1), p, hn, an
 
 today = date.today()
-st.caption("ESPN public scoreboard • UTC dates • Experimental model, not guaranteed outcomes.")
+st.caption("ESPN public scoreboard • UTC dates • Experimental model, not guaranteed outcomes. Some international competitions may have sparse coverage.")
 mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer"], horizontal=True)
 
 if mode == "Daily scan":
@@ -115,8 +134,8 @@ if mode == "Daily scan":
     if st.button("Scan games", type="primary"):
         st.session_state.pop("scan", None)
         with st.spinner("Loading schedule and history..."):
-            hist = load(target-timedelta(days=look), target-timedelta(days=1))
-            games = load(target, target)
+            hist = load(target-timedelta(days=look), target-timedelta(days=1), path, groups)
+            games = load(target, target, path, groups)
         if hist.empty or games.empty:
             st.warning("No games or history returned.")
         else:
@@ -133,7 +152,7 @@ if mode == "Daily scan":
                         "Home win %": round(100*p, 1), "Away win %": round(100*(1-p), 1),
                         "Projected home": hp, "Projected away": ap, "Projected total": total,
                         "Margin": round(hp-ap, 1), "Home history": hn, "Away history": an,
-                        "Status": g.status, "Total line": 220.5 if league == "NBA" else 145.5})
+                        "Status": g.status, "Total line": config["total"]})
                 st.session_state["scan"] = (key, rows)
     saved = st.session_state.get("scan")
     if saved and saved[0] == key:
@@ -171,7 +190,7 @@ elif mode == "Backtest":
         if start > end or (end-start).days > 90 or end >= today:
             st.error("Choose up to 91 days, ending before today.")
             st.stop()
-        data = load(start-timedelta(days=warm), end)
+        data = load(start-timedelta(days=warm), end, path, groups)
         if data.empty:
             st.warning("No data.")
             st.stop()
@@ -217,7 +236,7 @@ else:
         if start > end or (end-start).days > 90:
             st.error("Choose a valid range of at most 91 days.")
             st.stop()
-        df = load(start, end)
+        df = load(start, end, path, groups)
         if df.empty:
             st.info("No results.")
             st.stop()
