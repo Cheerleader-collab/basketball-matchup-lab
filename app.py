@@ -176,8 +176,21 @@ def model(history, h, a, neutral=False, target_date=None):
     home_points = (home_off + away_def) / 2
     away_points = (away_off + home_def) / 2
 
-    # Home-court advantage is applied once; neutral-site games receive none.
-    venue_advantage = 0.0 if neutral else home_factor / 2
+    # V7.1: estimate home-court margin from prior non-neutral games.
+    # Shrink the estimate toward the user setting to limit small-sample noise.
+    non_neutral = history[~history.neutral.fillna(False).astype(bool)]
+    if len(non_neutral):
+        observed_home_margin = float((non_neutral.hs - non_neutral.as_).mean())
+        prior_games = 80.0
+        estimated_home_margin = (
+            observed_home_margin * len(non_neutral) + home_factor * prior_games
+        ) / (len(non_neutral) + prior_games)
+    else:
+        estimated_home_margin = float(home_factor)
+    estimated_home_margin = max(0.0, min(4.0, estimated_home_margin))
+
+    # Neutral-site games receive no home-court adjustment.
+    venue_advantage = 0.0 if neutral else estimated_home_margin / 2.0
     home_points += venue_advantage
     away_points -= venue_advantage
 
@@ -210,7 +223,7 @@ def model(history, h, a, neutral=False, target_date=None):
 
 
 today = date.today()
-st.caption("ESPN public scoreboard • V7 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
+st.caption("ESPN public scoreboard • V7.1 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
 mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis", "100-factor audit"], horizontal=True)
 
 if mode == "Daily scan":
@@ -790,4 +803,4 @@ else:
 st.caption("Model uses recent scoring, defense and venue splits. No injury or roster adjustments. Historical results do not guarantee future outcomes.")
 
 
-st.caption("V7 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
+st.caption("V7.1 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
