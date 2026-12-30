@@ -115,6 +115,62 @@ def team_rest_days(history, team_id, target_date):
     return max(0, int((target.normalize() - last_date.normalize()).days))
 
 
+def expanding_probability_calibration(raw_probabilities, outcomes, min_history=60):
+    """Return prequential calibrated probabilities; each game uses earlier games only."""
+    raw = [float(x) for x in raw_probabilities]
+    y = [int(x) for x in outcomes]
+    calibrated = []
+    audit_rows = []
+    for i, p in enumerate(raw):
+        prior_p = raw[:i]
+        prior_y = y[:i]
+        if len(prior_p) < min_history or len(set(prior_y)) < 2:
+            q = p
+            method = "Raw (calibration warm-up)"
+        else:
+            # Regularized Platt scaling on logit(raw p), Newton updates.
+            xvals = [math.log(max(1e-5, min(1-1e-5, z)) /
+                              (1-max(1e-5, min(1-1e-5, z)))) for z in prior_p]
+            mean_x = sum(xvals) / len(xvals)
+            mean_y = sum(prior_y) / len(prior_y)
+            slope, intercept = 1.0, 0.0
+            for _ in range(40):
+                g0 = 0.0
+                g1 = 0.0
+                h00 = 1e-3
+                h01 = 0.0
+                h11 = 1e-3
+                for x, target in zip(xvals, prior_y):
+                    z = max(-30.0, min(30.0, intercept + slope*x))
+                    pred = 1.0 / (1.0 + math.exp(-z))
+                    w = max(1e-6, pred*(1-pred))
+                    err = target-pred
+                    g0 += err
+                    g1 += err*x
+                    h00 += w
+                    h01 += w*x
+                    h11 += w*x*x
+                det = h00*h11-h01*h01
+                if abs(det) < 1e-10:
+                    break
+                step_i = (g0*h11-g1*h01)/det
+                step_s = (g1*h00-g0*h01)/det
+                intercept += max(-1.0, min(1.0, step_i))
+                slope += max(-0.5, min(0.5, step_s))
+                slope = max(0.05, min(5.0, slope))
+                if abs(step_i)+abs(step_s) < 1e-6:
+                    break
+            x = math.log(max(1e-5, min(1-1e-5, p)) /
+                         (1-max(1e-5, min(1-1e-5, p))))
+            z = max(-30.0, min(30.0, intercept+slope*x))
+            q = 1.0/(1.0+math.exp(-z))
+            method = "Expanding Platt (prior games only)"
+        q = max(0.01, min(0.99, q))
+        calibrated.append(q)
+        audit_rows.append(method)
+    return calibrated, audit_rows
+
+
 def model(history, h, a, neutral=False, target_date=None):
     """
     V5 exploratory model:
@@ -223,7 +279,7 @@ def model(history, h, a, neutral=False, target_date=None):
 
 
 today = date.today()
-st.caption("ESPN public scoreboard • V7.1 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
+st.caption("ESPN public scoreboard • V8 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
 mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis", "100-factor audit"], horizontal=True)
 
 if mode == "Daily scan":
@@ -285,7 +341,7 @@ if mode == "Daily scan":
             c3.metric("Total points", g["Projected total"])
             st.write(f"Home win: {g['Home win %']}% | Away win: {g['Away win %']}%")
             st.write(f"Total lean: {g['Total lean']} ({g['Difference']:+.1f} points)")
-            st.caption("Win probabilities are approximate and uncalibrated. A total lean is not a probability.")
+            st.caption("Daily-scan probabilities are raw model estimates; walk-forward calibration is learned only during historical backtests. A total lean is not a probability.")
 
 elif mode == "Backtest":
     end = st.date_input("End date", today-timedelta(days=1))
@@ -318,7 +374,7 @@ elif mode == "Backtest":
                 continue
             y = int(g.hs > g.as_)
             results.append(dict(date=g.date, home=g.home, away=g.away,
-                p_home=p, home_won=y, correct=int((p>=.5)==bool(y)), brier=(p-y)**2,
+                p_home_raw=p, home_won=y,
                 projected_home=hp, projected_away=ap, projected_total=total,
                 actual_home=g.hs, actual_away=g.as_, actual_total=g.hs+g.as_,
                 home_error=hp-g.hs, away_error=ap-g.as_, total_error=total-g.hs-g.as_,
@@ -327,7 +383,14 @@ elif mode == "Backtest":
         if not results:
             st.warning("Insufficient completed games.")
         else:
-            df = pd.DataFrame(results)
+            df = pd.DataFrame(results).sort_values("date").reset_index(drop=True)
+            calibrated, calibration_method = expanding_probability_calibration(
+                df["p_home_raw"].tolist(), df["home_won"].tolist(), min_history=60
+            )
+            df["p_home"] = calibrated
+            df["calibration_method"] = calibration_method
+            df["correct"] = ((df["p_home"] >= 0.5) == df["home_won"].astype(bool)).astype(int)
+            df["brier"] = (df["p_home"] - df["home_won"]) ** 2
             a,b,c,d = st.columns(4)
             a.metric("Games", len(df))
             b.metric("Win accuracy", f"{df.correct.mean():.1%}")
@@ -344,6 +407,13 @@ elif mode == "Backtest":
             log_loss = -(df.home_won * clipped_p.apply(math.log) +
                          (1-df.home_won) * (1-clipped_p).apply(math.log)).mean()
             st.write("Log loss:", round(float(log_loss), 4))
+            raw_p = df["p_home_raw"].clip(eps, 1-eps)
+            raw_brier = float(((df["p_home_raw"]-df["home_won"])**2).mean())
+            raw_log_loss = float(-(df.home_won*raw_p.apply(math.log) +
+                                   (1-df.home_won)*(1-raw_p).apply(math.log)).mean())
+            st.write("Raw (uncalibrated) Brier:", round(raw_brier, 4))
+            st.write("Raw (uncalibrated) log loss:", round(raw_log_loss, 4))
+            st.write("Calibration warm-up:", "first 60 games use raw probabilities; subsequent games use prior games only.")
             calibration = df.copy()
             calibration["Probability band"] = pd.cut(
                 calibration.p_home,
@@ -372,7 +442,7 @@ elif mode == "Backtest":
             monthly_table["Total_MAE"] = monthly_table["Total_MAE"].round(2)
             st.markdown("### Results by month")
             st.dataframe(monthly_table, hide_index=True, use_container_width=True)
-            st.caption("Lower Brier score, log loss and MAE are better. Calibration bands with few games are noisy. This is an experimental model, not a validated betting system.")
+            st.caption("V8 calibration is prequential: each probability is calibrated only with earlier backtest games. The first 60 games remain raw. Lower Brier score, log loss and MAE are better. This remains experimental.")
             st.dataframe(df, use_container_width=True)
             st.download_button("Export backtest", df.to_csv(index=False), "backtest.csv", "text/csv")
 
@@ -398,7 +468,7 @@ elif mode == "Data explorer":
         st.dataframe(hh, use_container_width=True)
 
 elif mode == "100-factor audit":
-    st.subheader("V7 — 100-factor inventory and data availability")
+    st.subheader("V8 — 100-factor inventory and data availability")
     st.caption("This audits candidate factors; it does not claim all 100 are currently measured or used.")
     factor_rows = []
     factor_rows.append({"Category": 'Team strength', "Factor": 'Elo rating', "Current status": 'Available / derived'})
@@ -803,4 +873,4 @@ else:
 st.caption("Model uses recent scoring, defense and venue splits. No injury or roster adjustments. Historical results do not guarantee future outcomes.")
 
 
-st.caption("V7.1 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
+st.caption("V8 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
