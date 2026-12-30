@@ -309,6 +309,73 @@ else:
             comparison = pd.DataFrame([s1, s2], index=[home_team, away_team]).T
             st.dataframe(comparison, use_container_width=True)
 
+            # Venue splits, calculated separately for each team's home and away games.
+            st.markdown("### Home / away performance")
+            venue_rows = []
+            for team, games in [(home_team, tg_home), (away_team, tg_away)]:
+                for venue_name, subset in [("Home", games[games.home == team]),
+                                           ("Away", games[games.away == team])]:
+                    if subset.empty:
+                        venue_rows.append({"Team": team, "Venue": venue_name, "Games": 0,
+                                           "Wins": 0, "Win %": None, "Avg scored": None,
+                                           "Avg conceded": None, "Avg margin": None, "Avg total": None})
+                        continue
+                    scored = subset.hs if venue_name == "Home" else subset.as_
+                    conceded = subset.as_ if venue_name == "Home" else subset.hs
+                    wins = scored > conceded
+                    venue_rows.append({
+                        "Team": team, "Venue": venue_name, "Games": len(subset),
+                        "Wins": int(wins.sum()), "Win %": round(100*wins.mean(), 1),
+                        "Avg scored": round(scored.mean(), 1),
+                        "Avg conceded": round(conceded.mean(), 1),
+                        "Avg margin": round((scored-conceded).mean(), 1),
+                        "Avg total": round((subset.hs+subset.as_).mean(), 1)
+                    })
+            st.dataframe(pd.DataFrame(venue_rows), hide_index=True, use_container_width=True)
+
+            st.markdown("### Historical handicap and totals")
+            st.caption("Rates are calculated from completed games in the selected date range. They are descriptive, not predictions.")
+            line_col1, line_col2 = st.columns(2)
+            spread_line = line_col1.number_input(
+                f"{home_team} handicap line (points)", min_value=-50.0, max_value=50.0,
+                value=-5.5, step=0.5, key="analysis_spread_line")
+            total_line = line_col2.number_input(
+                "Match total points line", min_value=50.0, max_value=400.0,
+                value=float(config["total"]), step=0.5, key="analysis_total_line")
+
+            def team_margin(games, team):
+                return (games.hs - games.as_) if (games.home == team).all() else pd.Series(dtype=float)
+
+            # Use each team's own score margin; positive means that team won by that many.
+            def margins_for(games, team):
+                return games.apply(
+                    lambda r: (r.hs-r.as_) if r.home == team else (r.as_-r.hs), axis=1)
+
+            margin_home = margins_for(tg_home, home_team)
+            margin_away = margins_for(tg_away, away_team)
+            totals_home = tg_home.hs + tg_home.as_
+            totals_away = tg_away.hs + tg_away.as_
+            h2h_all_totals = None
+            h2h_all_margins = None
+
+            market_rows = []
+            for label, margins, totals in [
+                (home_team, margin_home, totals_home),
+                (away_team, margin_away, totals_away)
+            ]:
+                # A negative handicap means the selected team is giving points.
+                cover = (margins + spread_line) > 0 if label == home_team else (margins - spread_line) > 0
+                market_rows.append({
+                    "Team": label, "Games": len(margins),
+                    "Win %": round(100*(margins > 0).mean(), 1) if len(margins) else None,
+                    "Handicap cover %": round(100*cover.mean(), 1) if len(cover) else None,
+                    "Over %": round(100*(totals > total_line).mean(), 1) if len(totals) else None,
+                    "Under %": round(100*(totals < total_line).mean(), 1) if len(totals) else None,
+                    "Push %": round(100*(totals == total_line).mean(), 1) if len(totals) else None
+                })
+            st.dataframe(pd.DataFrame(market_rows), hide_index=True, use_container_width=True)
+            st.caption("Handicap convention: the home team's entered line is applied to its historical margin; the away team's comparison uses the opposite line. Pushes are excluded from over/under win rates.")
+
             h2h = data[((data.home == home_team) & (data.away == away_team)) |
                        ((data.home == away_team) & (data.away == home_team))].sort_values("time", ascending=False)
             st.markdown("### Head-to-head")
