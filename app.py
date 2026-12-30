@@ -438,6 +438,14 @@ else:
             st.caption("Period data is shown only when ESPN supplies linescores. For leagues using halves rather than four quarters, period labels may represent the source's periods; missing values are left blank.")
 
             st.markdown("### Team totals analysis")
+            st.caption("Team totals use a separate team-points line. The match total line above applies to both teams combined.")
+            team_line_default = round((float(config["total"]) / 2) * 2) / 2
+            team_total_line = st.number_input(
+                "Individual team points line",
+                min_value=40.0, max_value=250.0,
+                value=float(team_line_default), step=0.5,
+                key="analysis_team_total_line"
+            )
             team_total_rows = []
             for team, games in [(home_team, tg_home), (away_team, tg_away)]:
                 is_home_rows = games.home == team
@@ -445,10 +453,12 @@ else:
                 conceded = games.as_.where(is_home_rows, games.hs)
                 team_total_rows.append({
                     "Team": team, "Games": len(games),
-                    "Team points over line %": round(100*(scored > total_line).mean(), 1) if len(scored) else None,
-                    "Team points under line %": round(100*(scored < total_line).mean(), 1) if len(scored) else None,
-                    "Opponent points over line %": round(100*(conceded > total_line).mean(), 1) if len(conceded) else None,
-                    "Avg team points": round(scored.mean(), 1) if len(scored) else None
+                    "Team line": team_total_line,
+                    "Team points over line %": round(100*(scored > team_total_line).mean(), 1) if len(scored) else None,
+                    "Team points under line %": round(100*(scored < team_total_line).mean(), 1) if len(scored) else None,
+                    "Team line push %": round(100*(scored == team_total_line).mean(), 1) if len(scored) else None,
+                    "Avg team points": round(scored.mean(), 1) if len(scored) else None,
+                    "Avg opponent points": round(conceded.mean(), 1) if len(conceded) else None
                 })
             st.dataframe(pd.DataFrame(team_total_rows), hide_index=True, use_container_width=True)
 
@@ -486,7 +496,7 @@ else:
                                          ((sample.away == away_team) & (sample.as_ > sample.hs)).sum())
                     home_margins = margins_for(sample, home_team)
                     trend_rows.append({
-                        "Sample": f"Latest {len(sample)}",
+                        "Sample": f"Latest {n} (available: {len(sample)})",
                         f"{home_team} wins": home_team_wins,
                         f"{away_team} wins": away_team_wins,
                         "Avg total": round((sample.hs+sample.as_).mean(), 1),
