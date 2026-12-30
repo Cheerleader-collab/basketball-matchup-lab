@@ -367,9 +367,15 @@ def model(history, h, a, neutral=False, target_date=None, opponent_ratings=None)
     home_probability = 0.5 * (1 + math.erf(margin / (effective_sd * math.sqrt(2))))
     home_probability = max(0.01, min(0.99, home_probability))
 
+    diagnostics = {
+        "effective_margin_sd": round(effective_sd, 2),
+        "historical_margin_sd": round(historical_margin_sd, 2),
+        "estimated_home_margin": round(estimated_home_margin, 2),
+        "rest_adjustment": round(rest_adjustment, 2),
+    }
     return (
         home_points, away_points, round(home_points + away_points, 1),
-        home_probability, home_n, away_n, home_rest, away_rest
+        home_probability, home_n, away_n, home_rest, away_rest, diagnostics
     )
 
 
@@ -399,7 +405,7 @@ if mode == "Daily scan":
                         continue
                     # Some teams may have no completed game in the selected lookback.
                     try:
-                        hp, ap, total, p, hn, an, hrest, arest = model(
+                        hp, ap, total, p, hn, an, hrest, arest, _diag = model(
                             hist, g.hid, g.aid, g.neutral, target_date=target
                         )
                     except ValueError:
@@ -420,13 +426,13 @@ if mode == "Daily scan":
             st.subheader("Individual total lines")
             st.caption("Replace the default lines with the actual line for each game.")
             edited = st.data_editor(df, disabled=[c for c in df.columns if c != "Total line"],
-                hide_index=True, use_container_width=True, key="lines_"+str(key),
+                hide_index=True, width='stretch', key="lines_"+str(key),
                 column_config={"Total line": st.column_config.NumberColumn(min_value=0, max_value=400, step=0.5, required=True)})
             df = edited.copy()
             df["Difference"] = (df["Projected total"]-df["Total line"]).round(1)
             df["Total lean"] = df["Difference"].apply(lambda x: "OVER" if x>0 else "UNDER" if x<0 else "NO LEAN")
             st.subheader("Matchup predictions")
-            st.dataframe(df, hide_index=True, use_container_width=True)
+            st.dataframe(df, hide_index=True, width='stretch')
             st.download_button("Download predictions", df.to_csv(index=False), "predictions.csv", "text/csv")
             i = st.selectbox("Individual matchup", range(len(df)), format_func=lambda i: f"{df.iloc[i]['Home']} vs {df.iloc[i]['Away']}")
             g = df.iloc[i]
@@ -468,7 +474,7 @@ elif mode == "Backtest":
             # A league can have 20 historical games overall while one team is new
             # to the selected window. Skip that fixture rather than aborting the run.
             try:
-                hp, ap, total, p, hn, an, hrest, arest = model(
+                hp, ap, total, p, hn, an, hrest, arest, _diag = model(
                     hist, g.hid, g.aid, g.neutral,
                     target_date=g.date,
                     opponent_ratings=rating_cache[g.date]
@@ -534,7 +540,7 @@ elif mode == "Backtest":
             calibration_table["Mean_predicted_home_win"] = (100*calibration_table["Mean_predicted_home_win"]).round(1)
             calibration_table["Actual_home_win_rate"] = (100*calibration_table["Actual_home_win_rate"]).round(1)
             st.markdown("### Probability calibration")
-            st.dataframe(calibration_table, hide_index=True, use_container_width=True)
+            st.dataframe(calibration_table, hide_index=True, width='stretch')
             monthly = df.copy()
             monthly["Month"] = pd.to_datetime(monthly.date).dt.to_period("M").astype(str)
             monthly_table = monthly.groupby("Month").agg(
@@ -547,9 +553,9 @@ elif mode == "Backtest":
             monthly_table["Brier"] = monthly_table["Brier"].round(3)
             monthly_table["Total_MAE"] = monthly_table["Total_MAE"].round(2)
             st.markdown("### Results by month")
-            st.dataframe(monthly_table, hide_index=True, use_container_width=True)
+            st.dataframe(monthly_table, hide_index=True, width='stretch')
             st.caption("V10 calibration is date-batched: each probability uses completed games from strictly earlier dates only. Same-date outcomes never train one another; the first 60 prior games remain raw. Lower Brier score, log loss and MAE are better. This remains experimental.")
-            st.dataframe(df, use_container_width=True)
+            st.dataframe(df, width='stretch')
             st.download_button("Export backtest", df.to_csv(index=False), "backtest.csv", "text/csv")
 
 elif mode == "Data explorer":
@@ -564,14 +570,14 @@ elif mode == "Data explorer":
             st.info("No results.")
             st.stop()
         df["total_points"] = df.hs+df.as_
-        st.dataframe(df, use_container_width=True)
+        st.dataframe(df, width='stretch')
         st.download_button("Export CSV", df.to_csv(index=False), "games.csv", "text/csv")
         teams = sorted(set(df.home) | set(df.away))
         t1 = st.selectbox("Team 1", teams)
         t2 = st.selectbox("Team 2", teams, index=min(1,len(teams)-1))
         hh = df[df.final & (((df.home==t1)&(df.away==t2)) | ((df.home==t2)&(df.away==t1)))]
         st.write(f"{len(hh)} completed meetings in selected range")
-        st.dataframe(hh, use_container_width=True)
+        st.dataframe(hh, width='stretch')
 
 elif mode == "100-factor audit":
     st.subheader("V10 — 100-factor inventory and data availability")
@@ -678,9 +684,10 @@ elif mode == "100-factor audit":
     factor_rows.append({"Category": 'Market and calibration', "Factor": 'Total movement', "Current status": 'Requires another data source'})
     factor_rows.append({"Category": 'Market and calibration', "Factor": 'Market-implied probability', "Current status": 'Requires another data source'})
     audit_df = pd.DataFrame(factor_rows)
+    factor_groups = audit_df["Category"].nunique()
     st.metric("Candidate factors catalogued", len(audit_df))
-    st.metric("Categories", len(factor_groups))
-    st.dataframe(audit_df, hide_index=True, use_container_width=True)
+    st.metric("Categories", factor_groups)
+    st.dataframe(audit_df, hide_index=True, width='stretch')
     st.download_button("Download factor audit", audit_df.to_csv(index=False), "v6_factor_audit.csv", "text/csv")
     st.warning("Player availability, detailed box-score efficiency and historical bookmaker movement are not supplied by the current scoreboard feed. They are not fabricated or treated as zero.")
 
@@ -742,7 +749,7 @@ else:
             s1, s2 = summarize_team(tg_home, home_team), summarize_team(tg_away, away_team)
             st.markdown("### Team comparison")
             comparison = pd.DataFrame([s1, s2], index=[home_team, away_team]).T
-            st.dataframe(comparison, use_container_width=True)
+            st.dataframe(comparison, width='stretch')
 
             # Venue splits, calculated separately for each team's home and away games.
             st.markdown("### Home / away performance")
@@ -766,7 +773,7 @@ else:
                         "Avg margin": round((scored-conceded).mean(), 1),
                         "Avg total": round((subset.hs+subset.as_).mean(), 1)
                     })
-            st.dataframe(pd.DataFrame(venue_rows), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(venue_rows), hide_index=True, width='stretch')
 
             st.markdown("### Historical handicap and totals")
             st.caption("Rates are calculated from completed games in the selected date range. They are descriptive, not predictions.")
@@ -808,7 +815,7 @@ else:
                     "Under %": round(100*(totals < total_line).mean(), 1) if len(totals) else None,
                     "Push %": round(100*(totals == total_line).mean(), 1) if len(totals) else None
                 })
-            st.dataframe(pd.DataFrame(market_rows), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(market_rows), hide_index=True, width='stretch')
             st.caption("Handicap convention: the home team's entered line is applied to its historical margin; the away team's comparison uses the opposite line. Pushes are excluded from over/under win rates.")
 
             st.markdown("### First-half / period analysis")
@@ -855,7 +862,7 @@ else:
                         "Period 3 avg": round(own_p3.mean(), 1) if own_p3.notna().any() else None,
                         "Period 4 avg": round(own_p4.mean(), 1) if own_p4.notna().any() else None
                     })
-            st.dataframe(pd.DataFrame(period_rows), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(period_rows), hide_index=True, width='stretch')
             st.caption("Period data is shown only when ESPN supplies linescores. For leagues using halves rather than four quarters, period labels may represent the source's periods; missing values are left blank.")
 
             st.markdown("### Team totals analysis")
@@ -881,7 +888,7 @@ else:
                     "Avg team points": round(scored.mean(), 1) if len(scored) else None,
                     "Avg opponent points": round(conceded.mean(), 1) if len(conceded) else None
                 })
-            st.dataframe(pd.DataFrame(team_total_rows), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(team_total_rows), hide_index=True, width='stretch')
 
             h2h = data[((data.home == home_team) & (data.away == away_team)) |
                        ((data.home == away_team) & (data.away == home_team))].sort_values("time", ascending=False)
@@ -896,7 +903,7 @@ else:
                 recent_h2h["Total"] = recent_h2h.hs+recent_h2h.as_
                 st.write(f"Meetings found: **{len(h2h)}** · Showing latest {len(recent_h2h)}")
                 st.dataframe(recent_h2h[["date","home","hs","as_","away","Winner","Margin","Total"]],
-                             hide_index=True, use_container_width=True)
+                             hide_index=True, width='stretch')
                 home_wins = int(((h2h.home == home_team) & (h2h.hs > h2h.as_)).sum() +
                                 ((h2h.away == home_team) & (h2h.as_ > h2h.hs)).sum())
                 away_wins = int(((h2h.home == away_team) & (h2h.hs > h2h.as_)).sum() +
@@ -924,7 +931,7 @@ else:
                         f"{home_team} avg margin": round(home_margins.mean(), 1)
                     })
                 if trend_rows:
-                    st.dataframe(pd.DataFrame(trend_rows), hide_index=True, use_container_width=True)
+                    st.dataframe(pd.DataFrame(trend_rows), hide_index=True, width='stretch')
 
             st.markdown("### Recent form")
             f1, f2 = st.columns(2)
@@ -937,7 +944,7 @@ else:
                         recent["Opponent points"] = recent.apply(lambda r: r.as_ if r.home == team else r.hs, axis=1)
                         recent["Result"] = recent.apply(lambda r: "W" if r["Team points"] > r["Opponent points"] else "L", axis=1)
                         st.dataframe(recent[["date","home","hs","as_","away","Team points","Opponent points","Result"]],
-                                     hide_index=True, use_container_width=True)
+                                     hide_index=True, width='stretch')
                     else:
                         st.info("No recent games.")
 
