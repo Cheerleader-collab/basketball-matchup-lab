@@ -54,12 +54,26 @@ def fetch(day, league_path, league_groups=None):
                 return float(x.get("score"))
             except (TypeError, ValueError):
                 return None
+        # ESPN may provide period-by-period scores in competitor.linescores.
+        def periods(team):
+            values = []
+            for item in team.get("linescores", []) or []:
+                try:
+                    values.append(float(item.get("displayValue", item.get("value"))))
+                except (TypeError, ValueError):
+                    values.append(None)
+            values = (values + [None] * 4)[:4]
+            return values
+        hp = periods(h)
+        ap = periods(a)
         rows.append(dict(id=e["id"], date=e["date"][:10],
             home=h["team"]["displayName"], away=a["team"]["displayName"],
             hid=str(h["team"]["id"]), aid=str(a["team"]["id"]),
             hs=score(h), as_=score(a), final=bool(status.get("completed")),
             status=status.get("description", ""), time=e["date"],
-            neutral=bool(c.get("neutralSite", False))))
+            neutral=bool(c.get("neutralSite", False)),
+            h_p1=hp[0], h_p2=hp[1], h_p3=hp[2], h_p4=hp[3],
+            a_p1=ap[0], a_p2=ap[1], a_p3=ap[2], a_p4=ap[3]))
     return rows
 
 def load(start, end, league_path, league_groups=None):
@@ -376,6 +390,51 @@ else:
             st.dataframe(pd.DataFrame(market_rows), hide_index=True, use_container_width=True)
             st.caption("Handicap convention: the home team's entered line is applied to its historical margin; the away team's comparison uses the opposite line. Pushes are excluded from over/under win rates.")
 
+            st.markdown("### First-half / period analysis")
+            period_rows = []
+            for team, games in [(home_team, tg_home), (away_team, tg_away)]:
+                for venue_name, subset in [("All games", games)]:
+                    if subset.empty:
+                        continue
+                    is_home_rows = subset.home == team
+                    own_p1 = subset.h_p1.where(is_home_rows, subset.a_p1)
+                    own_p2 = subset.h_p2.where(is_home_rows, subset.a_p2)
+                    opp_p1 = subset.a_p1.where(is_home_rows, subset.h_p1)
+                    opp_p2 = subset.a_p2.where(is_home_rows, subset.h_p2)
+                    own_p3 = subset.h_p3.where(is_home_rows, subset.a_p3)
+                    own_p4 = subset.h_p4.where(is_home_rows, subset.a_p4)
+                    opp_p3 = subset.a_p3.where(is_home_rows, subset.h_p3)
+                    opp_p4 = subset.a_p4.where(is_home_rows, subset.h_p4)
+                    first_half = own_p1 + own_p2
+                    opp_first_half = opp_p1 + opp_p2
+                    period_rows.append({
+                        "Team": team, "Games with period data": int(first_half.notna().sum()),
+                        "1st half scored": round(first_half.mean(), 1) if first_half.notna().any() else None,
+                        "1st half conceded": round(opp_first_half.mean(), 1) if opp_first_half.notna().any() else None,
+                        "1st half win %": round(100*(first_half > opp_first_half).mean(), 1) if first_half.notna().any() else None,
+                        "Period 1 avg": round(own_p1.mean(), 1) if own_p1.notna().any() else None,
+                        "Period 2 avg": round(own_p2.mean(), 1) if own_p2.notna().any() else None,
+                        "Period 3 avg": round(own_p3.mean(), 1) if own_p3.notna().any() else None,
+                        "Period 4 avg": round(own_p4.mean(), 1) if own_p4.notna().any() else None
+                    })
+            st.dataframe(pd.DataFrame(period_rows), hide_index=True, use_container_width=True)
+            st.caption("Period data is shown only when ESPN supplies linescores. For leagues using halves rather than four quarters, period labels may represent the source's periods; missing values are left blank.")
+
+            st.markdown("### Team totals analysis")
+            team_total_rows = []
+            for team, games in [(home_team, tg_home), (away_team, tg_away)]:
+                is_home_rows = games.home == team
+                scored = games.hs.where(is_home_rows, games.as_)
+                conceded = games.as_.where(is_home_rows, games.hs)
+                team_total_rows.append({
+                    "Team": team, "Games": len(games),
+                    "Team points over line %": round(100*(scored > total_line).mean(), 1) if len(scored) else None,
+                    "Team points under line %": round(100*(scored < total_line).mean(), 1) if len(scored) else None,
+                    "Opponent points over line %": round(100*(conceded > total_line).mean(), 1) if len(conceded) else None,
+                    "Avg team points": round(scored.mean(), 1) if len(scored) else None
+                })
+            st.dataframe(pd.DataFrame(team_total_rows), hide_index=True, use_container_width=True)
+
             h2h = data[((data.home == home_team) & (data.away == away_team)) |
                        ((data.home == away_team) & (data.away == home_team))].sort_values("time", ascending=False)
             st.markdown("### Head-to-head")
@@ -398,6 +457,26 @@ else:
                 a.metric(f"{home_team} H2H wins", home_wins)
                 b.metric(f"{away_team} H2H wins", away_wins)
                 c.metric("Average H2H total", round((h2h.hs+h2h.as_).mean(),1))
+                st.markdown("#### Head-to-head trend summary")
+                trend_rows = []
+                for n in (5, 10):
+                    sample = h2h.head(n)
+                    if sample.empty:
+                        continue
+                    home_team_wins = int(((sample.home == home_team) & (sample.hs > sample.as_)).sum() +
+                                         ((sample.away == home_team) & (sample.as_ > sample.hs)).sum())
+                    away_team_wins = int(((sample.home == away_team) & (sample.hs > sample.as_)).sum() +
+                                         ((sample.away == away_team) & (sample.as_ > sample.hs)).sum())
+                    home_margins = margins_for(sample, home_team)
+                    trend_rows.append({
+                        "Sample": f"Latest {len(sample)}",
+                        f"{home_team} wins": home_team_wins,
+                        f"{away_team} wins": away_team_wins,
+                        "Avg total": round((sample.hs+sample.as_).mean(), 1),
+                        f"{home_team} avg margin": round(home_margins.mean(), 1)
+                    })
+                if trend_rows:
+                    st.dataframe(pd.DataFrame(trend_rows), hide_index=True, use_container_width=True)
 
             st.markdown("### Recent form")
             f1, f2 = st.columns(2)
@@ -413,6 +492,24 @@ else:
                                      hide_index=True, use_container_width=True)
                     else:
                         st.info("No recent games.")
+
+            st.markdown("### Prediction summary")
+            id_home_rows = data[data.home == home_team]
+            id_away_rows = data[data.away == away_team]
+            home_id = str(id_home_rows.iloc[-1].hid) if not id_home_rows.empty else (
+                str(data[data.away == home_team].iloc[-1].aid) if (data.away == home_team).any() else None)
+            away_id = str(id_away_rows.iloc[-1].aid) if not id_away_rows.empty else (
+                str(data[data.home == away_team].iloc[-1].hid) if (data.home == away_team).any() else None)
+            if home_id and away_id and len(data) >= 20:
+                pred_home, pred_away, pred_total, pred_prob, _, _ = model(data, home_id, away_id, False)
+                pc1, pc2, pc3, pc4 = st.columns(4)
+                pc1.metric("Projected score", f"{pred_home:.1f} - {pred_away:.1f}")
+                pc2.metric("Projected winner", home_team if pred_prob >= 0.5 else away_team)
+                pc3.metric(f"{home_team} win probability", f"{100*pred_prob:.1f}%")
+                pc4.metric("Projected total", f"{pred_total:.1f}")
+                st.caption("Exploratory projection using the selected historical dataset. It is not a pre-game walk-forward forecast and is not calibrated.")
+            else:
+                st.info("At least 20 completed games and valid team IDs are needed for the exploratory projection.")
 
             st.markdown("### Compare with Maçkolik odds")
             st.caption("Enter the prices shown on the Maçkolik match page. These are manual inputs; historical opening/closing prices are not inferred.")
