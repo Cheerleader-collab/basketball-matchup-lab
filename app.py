@@ -124,8 +124,8 @@ def model(history, h, a, neutral=False):
     return hp, ap, round(hp+ap, 1), p, hn, an
 
 today = date.today()
-st.caption("ESPN public scoreboard • UTC dates • Experimental model, not guaranteed outcomes. Some international competitions may have sparse coverage.")
-mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer"], horizontal=True)
+st.caption("ESPN public scoreboard • UTC dates • Experimental model, not guaranteed outcomes. Maçkolik odds can be entered manually for comparison.")
+mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis"], horizontal=True)
 
 if mode == "Daily scan":
     target = st.date_input("Game date", today)
@@ -229,7 +229,7 @@ elif mode == "Backtest":
             st.dataframe(df, use_container_width=True)
             st.download_button("Export backtest", df.to_csv(index=False), "backtest.csv", "text/csv")
 
-else:
+elif mode == "Data explorer":
     end = st.date_input("End date", today-timedelta(days=1))
     start = st.date_input("Start date", end-timedelta(days=7))
     if st.button("Load results"):
@@ -249,4 +249,119 @@ else:
         hh = df[df.final & (((df.home==t1)&(df.away==t2)) | ((df.home==t2)&(df.away==t1)))]
         st.write(f"{len(hh)} completed meetings in selected range")
         st.dataframe(hh, use_container_width=True)
+else:
+    st.subheader("Match analysis")
+    st.caption("Team comparison and head-to-head analysis are calculated from completed ESPN games in the selected date range.")
+    end = st.date_input("Analysis end date", today-timedelta(days=1), key="analysis_end")
+    start = st.date_input("Analysis start date", end-timedelta(days=180), key="analysis_start")
+    if st.button("Load matchup data", type="primary", key="load_match_analysis"):
+        if start > end or (end-start).days > 730:
+            st.error("Choose a valid date range of at most 731 days.")
+            st.stop()
+        data = load(start, end, path, groups)
+        if data.empty:
+            st.warning("No matches returned for this league and date range.")
+            st.stop()
+        data = completed(data)
+        if data.empty:
+            st.warning("No completed games in this date range.")
+            st.stop()
+        st.session_state["analysis_data"] = data
+
+    data = st.session_state.get("analysis_data")
+    if data is not None and not data.empty:
+        teams = sorted(set(data.home.dropna()) | set(data.away.dropna()))
+        if len(teams) < 2:
+            st.info("Not enough teams in the selected data.")
+        else:
+            c1, c2 = st.columns(2)
+            home_team = c1.selectbox("Home team", teams, key="analysis_home")
+            away_options = [t for t in teams if t != home_team]
+            away_team = c2.selectbox("Away team", away_options, key="analysis_away")
+
+            def team_games(frame, team):
+                return frame[(frame.hid == str(frame.loc[(frame.home == team), "hid"].iloc[0]) if (frame.home == team).any() else frame.hid == "__none__") |
+                             (frame.aid == str(frame.loc[(frame.away == team), "aid"].iloc[0]) if (frame.away == team).any() else frame.aid == "__none__")].sort_values("time")
+
+            # Team identity is taken from either home or away rows; names are the stable selector.
+            tg_home = data[(data.home == home_team) | (data.away == home_team)].sort_values("time")
+            tg_away = data[(data.home == away_team) | (data.away == away_team)].sort_values("time")
+
+            def summarize_team(games, team):
+                if games.empty:
+                    return {}
+                is_home = games.home == team
+                scored = games.hs.where(is_home, games.as_)
+                conceded = games.as_.where(is_home, games.hs)
+                wins = ((is_home & (games.hs > games.as_)) | (~is_home & (games.as_ > games.hs)))
+                return {
+                    "Games": len(games),
+                    "Wins": int(wins.sum()),
+                    "Win %": round(100*wins.mean(), 1),
+                    "Avg scored": round(scored.mean(), 1),
+                    "Avg conceded": round(conceded.mean(), 1),
+                    "Avg margin": round((scored-conceded).mean(), 1),
+                    "Avg total": round((games.hs+games.as_).mean(), 1),
+                }
+
+            s1, s2 = summarize_team(tg_home, home_team), summarize_team(tg_away, away_team)
+            st.markdown("### Team comparison")
+            comparison = pd.DataFrame([s1, s2], index=[home_team, away_team]).T
+            st.dataframe(comparison, use_container_width=True)
+
+            h2h = data[((data.home == home_team) & (data.away == away_team)) |
+                       ((data.home == away_team) & (data.away == home_team))].sort_values("time", ascending=False)
+            st.markdown("### Head-to-head")
+            if h2h.empty:
+                st.info("No direct meetings found in this date range.")
+            else:
+                recent_h2h = h2h.head(10).copy()
+                recent_h2h["Winner"] = recent_h2h.apply(
+                    lambda r: r.home if r.hs > r.as_ else r.away if r.as_ > r.hs else "Tie", axis=1)
+                recent_h2h["Margin"] = (recent_h2h.hs-recent_h2h.as_).abs()
+                recent_h2h["Total"] = recent_h2h.hs+recent_h2h.as_
+                st.write(f"Meetings found: **{len(h2h)}** · Showing latest {len(recent_h2h)}")
+                st.dataframe(recent_h2h[["date","home","hs","as_","away","Winner","Margin","Total"]],
+                             hide_index=True, use_container_width=True)
+                home_wins = int(((h2h.home == home_team) & (h2h.hs > h2h.as_)).sum() +
+                                ((h2h.away == home_team) & (h2h.as_ > h2h.hs)).sum())
+                away_wins = int(((h2h.home == away_team) & (h2h.hs > h2h.as_)).sum() +
+                                ((h2h.away == away_team) & (h2h.as_ > h2h.hs)).sum())
+                a,b,c = st.columns(3)
+                a.metric(f"{home_team} H2H wins", home_wins)
+                b.metric(f"{away_team} H2H wins", away_wins)
+                c.metric("Average H2H total", round((h2h.hs+h2h.as_).mean(),1))
+
+            st.markdown("### Recent form")
+            f1, f2 = st.columns(2)
+            for col, games, team in [(f1,tg_home,home_team),(f2,tg_away,away_team)]:
+                with col:
+                    st.markdown(f"**{team} — last 10**")
+                    recent = games.tail(10).copy().sort_values("time", ascending=False)
+                    if not recent.empty:
+                        recent["Team points"] = recent.apply(lambda r: r.hs if r.home == team else r.as_, axis=1)
+                        recent["Opponent points"] = recent.apply(lambda r: r.as_ if r.home == team else r.hs, axis=1)
+                        recent["Result"] = recent.apply(lambda r: "W" if r["Team points"] > r["Opponent points"] else "L", axis=1)
+                        st.dataframe(recent[["date","home","hs","as_","away","Team points","Opponent points","Result"]],
+                                     hide_index=True, use_container_width=True)
+                    else:
+                        st.info("No recent games.")
+
+            st.markdown("### Compare with Maçkolik odds")
+            st.caption("Enter the prices shown on the Maçkolik match page. These are manual inputs; historical opening/closing prices are not inferred.")
+            o1, ox, o2 = st.columns(3)
+            odd_home = o1.number_input("Home odds", min_value=1.01, max_value=100.0, value=1.90, step=0.01, key="odd_h")
+            odd_draw = ox.number_input("Draw odds (basketball: leave unused)", min_value=1.01, max_value=100.0, value=3.00, step=0.01, key="odd_x")
+            odd_away = o2.number_input("Away odds", min_value=1.01, max_value=100.0, value=1.90, step=0.01, key="odd_a")
+            inv_h, inv_a = 1/odd_home, 1/odd_away
+            overround = inv_h+inv_a
+            fair_h, fair_a = inv_h/overround, inv_a/overround
+            x1,x2,x3 = st.columns(3)
+            x1.metric("Market home probability", f"{100*fair_h:.1f}%")
+            x2.metric("Market away probability", f"{100*fair_a:.1f}%")
+            x3.metric("Two-way overround", f"{100*(overround-1):.1f}%")
+            st.caption("Odds are converted to normalized implied probabilities. No model edge is claimed here because this analysis view does not yet generate a calibrated matchup probability.")
+    else:
+        st.info("Choose a date range and click **Load matchup data** to begin.")
+
 st.caption("Model uses recent scoring, defense and venue splits. No injury or roster adjustments. Historical results do not guarantee future outcomes.")
