@@ -186,6 +186,60 @@ def expanding_probability_calibration(raw_probabilities, outcomes, dates, min_hi
     return calibrated, audit_rows
 
 
+def opponent_adjusted_ratings(history, as_of=None, half_life_days=90):
+    """Estimate team offense/defense strengths from prior games only.
+
+    Iterative, regularized ratings are centered on the selected league's scoring
+    environment. Recent games receive exponentially greater weight.
+    """
+    data = completed(history.copy())
+    if data.empty:
+        return {}
+    dates = pd.to_datetime(data["date"], errors="coerce")
+    if as_of is not None:
+        cutoff = pd.Timestamp(as_of).normalize()
+        data = data[dates < cutoff].copy()
+        dates = pd.to_datetime(data["date"], errors="coerce")
+    if data.empty:
+        return {}
+
+    end_day = dates.max()
+    age = (end_day - dates).dt.days.clip(lower=0)
+    weights = (0.5 ** (age / float(half_life_days))).astype(float)
+    base_home = float(data.hs.mean())
+    base_away = float(data.as_.mean())
+    teams = sorted(set(data.hid.astype(str)) | set(data.aid.astype(str)))
+    offense = {team: 0.0 for team in teams}
+    defense = {team: 0.0 for team in teams}
+
+    # Each iteration removes the estimated quality of the opposing defense
+    # from observed scoring and estimates defense against opposing offense.
+    for _ in range(12):
+        new_off, new_def = {}, {}
+        for team in teams:
+            off_num = off_den = def_num = def_den = 0.0
+            for idx, game in enumerate(data.itertuples(index=False)):
+                w = float(weights.iloc[idx])
+                home_id, away_id = str(game.hid), str(game.aid)
+                if team == home_id:
+                    off_num += w * (float(game.hs) - base_home - defense[away_id])
+                    off_den += w
+                    def_num += w * (base_away + offense[away_id] - float(game.as_))
+                    def_den += w
+                elif team == away_id:
+                    off_num += w * (float(game.as_) - base_away - defense[home_id])
+                    off_den += w
+                    def_num += w * (base_home + offense[home_id] - float(game.hs))
+                    def_den += w
+            # Prior strength of zero points, equivalent to several average games.
+            prior = 6.0
+            new_off[team] = off_num / (off_den + prior) if off_den else 0.0
+            new_def[team] = def_num / (def_den + prior) if def_den else 0.0
+        offense, defense = new_off, new_def
+
+    return {team: {"off": offense[team], "def": defense[team]} for team in teams}
+
+
 def model(history, h, a, neutral=False, target_date=None):
     """
     V5 exploratory model:
@@ -202,6 +256,7 @@ def model(history, h, a, neutral=False, target_date=None):
     league_away = float(history.as_.mean())
     league_base = (league_home + league_away) / 2
     venue_gap = (league_home - league_away) / 2
+    opponent_ratings = opponent_adjusted_ratings(history, as_of=target_date)
 
     def estimate(team_id, expected_home):
         team_games = history[
@@ -220,23 +275,47 @@ def model(history, h, a, neutral=False, target_date=None):
                 "at_home": at_home,
                 "off": scored - venue_adj,
                 "def": allowed + venue_adj,
+                "date": g.date,
+                "opponent_id": str(g.aid if at_home else g.hid),
             })
 
-        def shrunk_mean(values, baseline):
+        def shrunk_mean(values, baseline, sample_records=None):
             prior_weight = 5.0
-            return (sum(values) + prior_weight * baseline) / (len(values) + prior_weight)
+            if not values:
+                return baseline
+            if sample_records is None:
+                weights = [1.0] * len(values)
+            else:
+                newest = pd.Timestamp(sample_records[-1]["date"])
+                weights = [
+                    0.5 ** (max(0, (newest - pd.Timestamp(r["date"])).days) / 45.0)
+                    for r in sample_records
+                ]
+            return (sum(v*w for v, w in zip(values, weights)) + prior_weight*baseline) / (sum(weights) + prior_weight)
 
         # Recent form is blended over three windows, with a venue-specific component.
         blended_off, blended_def = 0.0, 0.0
         for window, weight in [(5, 0.25), (10, 0.35), (20, 0.40)]:
             sample = records[-window:]
-            all_off = shrunk_mean([r["off"] for r in sample], league_base)
-            all_def = shrunk_mean([r["def"] for r in sample], league_base)
+            all_off = shrunk_mean([r["off"] for r in sample], league_base, sample)
+            all_def = shrunk_mean([r["def"] for r in sample], league_base, sample)
             venue_sample = [r for r in sample if r["at_home"] == expected_home]
-            venue_off = shrunk_mean([r["off"] for r in venue_sample], league_base)
-            venue_def = shrunk_mean([r["def"] for r in venue_sample], league_base)
+            venue_off = shrunk_mean([r["off"] for r in venue_sample], league_base, venue_sample)
+            venue_def = shrunk_mean([r["def"] for r in venue_sample], league_base, venue_sample)
             blended_off += weight * (0.70 * all_off + 0.30 * venue_off)
             blended_def += weight * (0.70 * all_def + 0.30 * venue_def)
+
+        # Adjust estimates for the strength of opponents faced.
+        opponent_adj_off, opponent_adj_def = 0.0, 0.0
+        if records:
+            for r in records[-20:]:
+                rating = opponent_ratings.get(r["opponent_id"], {"off": 0.0, "def": 0.0})
+                opponent_adj_off += rating["def"]
+                opponent_adj_def += rating["off"]
+            opponent_adj_off /= min(20, len(records))
+            opponent_adj_def /= min(20, len(records))
+            blended_off -= 0.20 * opponent_adj_off
+            blended_def -= 0.20 * opponent_adj_def
 
         return blended_off, blended_def, len(records)
 
@@ -294,7 +373,7 @@ def model(history, h, a, neutral=False, target_date=None):
 
 
 today = date.today()
-st.caption("ESPN public scoreboard • V9 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
+st.caption("ESPN public scoreboard • V10 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
 mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis", "100-factor audit"], horizontal=True)
 
 if mode == "Daily scan":
@@ -460,7 +539,7 @@ elif mode == "Backtest":
             monthly_table["Total_MAE"] = monthly_table["Total_MAE"].round(2)
             st.markdown("### Results by month")
             st.dataframe(monthly_table, hide_index=True, use_container_width=True)
-            st.caption("V9 calibration is date-batched: each probability uses completed games from strictly earlier dates only. Same-date outcomes never train one another; the first 60 prior games remain raw. Lower Brier score, log loss and MAE are better. This remains experimental.")
+            st.caption("V10 calibration is date-batched: each probability uses completed games from strictly earlier dates only. Same-date outcomes never train one another; the first 60 prior games remain raw. Lower Brier score, log loss and MAE are better. This remains experimental.")
             st.dataframe(df, use_container_width=True)
             st.download_button("Export backtest", df.to_csv(index=False), "backtest.csv", "text/csv")
 
@@ -486,7 +565,7 @@ elif mode == "Data explorer":
         st.dataframe(hh, use_container_width=True)
 
 elif mode == "100-factor audit":
-    st.subheader("V8 — 100-factor inventory and data availability")
+    st.subheader("V10 — 100-factor inventory and data availability")
     st.caption("This audits candidate factors; it does not claim all 100 are currently measured or used.")
     factor_rows = []
     factor_rows.append({"Category": 'Team strength', "Factor": 'Elo rating', "Current status": 'Available / derived'})
@@ -891,4 +970,4 @@ else:
 st.caption("Model uses recent scoring, defense and venue splits. No injury or roster adjustments. Historical results do not guarantee future outcomes.")
 
 
-st.caption("V9 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
+st.caption("V10 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
