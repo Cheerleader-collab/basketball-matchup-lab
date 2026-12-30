@@ -195,7 +195,13 @@ def model(history, h, a, neutral=False, target_date=None):
     home_points = round(max(0.0, home_points), 1)
     away_points = round(max(0.0, away_points), 1)
     margin = home_points - away_points
-    home_probability = 0.5 * (1 + math.erf(margin / (spread_sd * math.sqrt(2))))
+    # V7: widen uncertainty using historical game-margin variability.
+    # This is a conservative shrinkage of extreme probabilities, not a fitted
+    # calibration model; proper calibration is reported in the backtest below.
+    historical_margin_sd = float((history.hs - history.as_).std()) if len(history) > 1 else spread_sd
+    effective_sd = max(8.0, min(24.0, 0.80 * spread_sd + 0.20 * historical_margin_sd))
+    home_probability = 0.5 * (1 + math.erf(margin / (effective_sd * math.sqrt(2))))
+    home_probability = max(0.01, min(0.99, home_probability))
 
     return (
         home_points, away_points, round(home_points + away_points, 1),
@@ -204,7 +210,7 @@ def model(history, h, a, neutral=False, target_date=None):
 
 
 today = date.today()
-st.caption("ESPN public scoreboard • V6 multi-signal experimental model: Elo, recent form, offense/defense, venue and schedule factors. Not calibrated; unavailable data factors are excluded.")
+st.caption("ESPN public scoreboard • V7 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
 mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis", "100-factor audit"], horizontal=True)
 
 if mode == "Daily scan":
@@ -320,7 +326,40 @@ elif mode == "Backtest":
             st.write("Away scoring bias:", round(df.away_error.mean(), 2))
             st.write("Predicted home favorites:", f"{(df.p_home>=.5).mean():.1%}")
             st.write("Actual home wins:", f"{df.home_won.mean():.1%}")
-            st.caption("Lower Brier score and MAE are better. Positive scoring bias means overprediction.")
+            eps = 1e-6
+            clipped_p = df.p_home.clip(eps, 1-eps)
+            log_loss = -(df.home_won * clipped_p.apply(math.log) +
+                         (1-df.home_won) * (1-clipped_p).apply(math.log)).mean()
+            st.write("Log loss:", round(float(log_loss), 4))
+            calibration = df.copy()
+            calibration["Probability band"] = pd.cut(
+                calibration.p_home,
+                bins=[0, .4, .5, .6, .7, .8, .9, 1.0],
+                include_lowest=True
+            )
+            calibration_table = calibration.groupby("Probability band", observed=False).agg(
+                Games=("home_won", "size"),
+                Mean_predicted_home_win=("p_home", "mean"),
+                Actual_home_win_rate=("home_won", "mean")
+            ).reset_index()
+            calibration_table["Mean_predicted_home_win"] = (100*calibration_table["Mean_predicted_home_win"]).round(1)
+            calibration_table["Actual_home_win_rate"] = (100*calibration_table["Actual_home_win_rate"]).round(1)
+            st.markdown("### Probability calibration")
+            st.dataframe(calibration_table, hide_index=True, use_container_width=True)
+            monthly = df.copy()
+            monthly["Month"] = pd.to_datetime(monthly.date).dt.to_period("M").astype(str)
+            monthly_table = monthly.groupby("Month").agg(
+                Games=("home_won", "size"),
+                Accuracy=("correct", "mean"),
+                Brier=("brier", "mean"),
+                Total_MAE=("absolute_error", "mean")
+            ).reset_index()
+            monthly_table["Accuracy"] = (100*monthly_table["Accuracy"]).round(1)
+            monthly_table["Brier"] = monthly_table["Brier"].round(3)
+            monthly_table["Total_MAE"] = monthly_table["Total_MAE"].round(2)
+            st.markdown("### Results by month")
+            st.dataframe(monthly_table, hide_index=True, use_container_width=True)
+            st.caption("Lower Brier score, log loss and MAE are better. Calibration bands with few games are noisy. This is an experimental model, not a validated betting system.")
             st.dataframe(df, use_container_width=True)
             st.download_button("Export backtest", df.to_csv(index=False), "backtest.csv", "text/csv")
 
@@ -346,7 +385,7 @@ elif mode == "Data explorer":
         st.dataframe(hh, use_container_width=True)
 
 elif mode == "100-factor audit":
-    st.subheader("V6 — 100-factor inventory and data availability")
+    st.subheader("V7 — 100-factor inventory and data availability")
     st.caption("This audits candidate factors; it does not claim all 100 are currently measured or used.")
     factor_rows = []
     factor_rows.append({"Category": 'Team strength', "Factor": 'Elo rating', "Current status": 'Available / derived'})
@@ -751,4 +790,4 @@ else:
 st.caption("Model uses recent scoring, defense and venue splits. No injury or roster adjustments. Historical results do not guarantee future outcomes.")
 
 
-st.caption("V6 is experimental. Factor availability varies by competition; no injury, lineup or bookmaker-history data is assumed unless connected and verified.")
+st.caption("V7 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
