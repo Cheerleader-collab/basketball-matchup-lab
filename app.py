@@ -240,7 +240,7 @@ def opponent_adjusted_ratings(history, as_of=None, half_life_days=90):
     return {team: {"off": offense[team], "def": defense[team]} for team in teams}
 
 
-def model(history, h, a, neutral=False, target_date=None):
+def model(history, h, a, neutral=False, target_date=None, opponent_ratings=None):
     """
     V5 exploratory model:
     - blends last 5/10/20 games with shrinkage to league scoring baseline
@@ -256,7 +256,8 @@ def model(history, h, a, neutral=False, target_date=None):
     league_away = float(history.as_.mean())
     league_base = (league_home + league_away) / 2
     venue_gap = (league_home - league_away) / 2
-    opponent_ratings = opponent_adjusted_ratings(history, as_of=target_date)
+    if opponent_ratings is None:
+        opponent_ratings = opponent_adjusted_ratings(history, as_of=target_date)
 
     def estimate(team_id, expected_home):
         team_games = history[
@@ -452,17 +453,25 @@ elif mode == "Backtest":
             st.stop()
         data = completed(data)
         results = []
+        # Precompute opponent ratings once per game date, not once per fixture.
+        # This avoids repeatedly running the iterative rating calculation for
+        # every matchup on the same date and prevents Streamlit timeouts.
+        rating_cache = {}
         for g in data.itertuples(index=False):
             if g.date < start.isoformat() or g.hs == g.as_:
                 continue
             hist = data[data.date < g.date]
             if len(hist) < 20:
                 continue
+            if g.date not in rating_cache:
+                rating_cache[g.date] = opponent_adjusted_ratings(hist, as_of=g.date)
             # A league can have 20 historical games overall while one team is new
             # to the selected window. Skip that fixture rather than aborting the run.
             try:
                 hp, ap, total, p, hn, an, hrest, arest = model(
-                    hist, g.hid, g.aid, g.neutral, target_date=g.date
+                    hist, g.hid, g.aid, g.neutral,
+                    target_date=g.date,
+                    opponent_ratings=rating_cache[g.date]
                 )
             except ValueError:
                 continue
