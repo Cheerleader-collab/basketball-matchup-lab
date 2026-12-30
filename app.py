@@ -397,14 +397,31 @@ else:
                     if subset.empty:
                         continue
                     is_home_rows = subset.home == team
-                    own_p1 = subset.h_p1.where(is_home_rows, subset.a_p1)
-                    own_p2 = subset.h_p2.where(is_home_rows, subset.a_p2)
-                    opp_p1 = subset.a_p1.where(is_home_rows, subset.h_p1)
-                    opp_p2 = subset.a_p2.where(is_home_rows, subset.h_p2)
-                    own_p3 = subset.h_p3.where(is_home_rows, subset.a_p3)
-                    own_p4 = subset.h_p4.where(is_home_rows, subset.a_p4)
-                    opp_p3 = subset.a_p3.where(is_home_rows, subset.h_p3)
-                    opp_p4 = subset.a_p4.where(is_home_rows, subset.h_p4)
+
+                    # Some ESPN league responses do not include linescores.
+                    # Use aligned missing-value Series instead of assuming these columns exist.
+                    def period_column(frame, column):
+                        values = frame[column] if column in frame.columns else pd.Series(
+                            float("nan"), index=frame.index, dtype="float64")
+                        return pd.to_numeric(values, errors="coerce")
+
+                    h_p1 = period_column(subset, "h_p1")
+                    h_p2 = period_column(subset, "h_p2")
+                    h_p3 = period_column(subset, "h_p3")
+                    h_p4 = period_column(subset, "h_p4")
+                    a_p1 = period_column(subset, "a_p1")
+                    a_p2 = period_column(subset, "a_p2")
+                    a_p3 = period_column(subset, "a_p3")
+                    a_p4 = period_column(subset, "a_p4")
+
+                    own_p1 = h_p1.where(is_home_rows, a_p1)
+                    own_p2 = h_p2.where(is_home_rows, a_p2)
+                    opp_p1 = a_p1.where(is_home_rows, h_p1)
+                    opp_p2 = a_p2.where(is_home_rows, h_p2)
+                    own_p3 = h_p3.where(is_home_rows, a_p3)
+                    own_p4 = h_p4.where(is_home_rows, a_p4)
+                    opp_p3 = a_p3.where(is_home_rows, h_p3)
+                    opp_p4 = a_p4.where(is_home_rows, h_p4)
                     first_half = own_p1 + own_p2
                     opp_first_half = opp_p1 + opp_p2
                     period_rows.append({
