@@ -115,59 +115,74 @@ def team_rest_days(history, team_id, target_date):
     return max(0, int((target.normalize() - last_date.normalize()).days))
 
 
-def expanding_probability_calibration(raw_probabilities, outcomes, min_history=60):
-    """Return prequential calibrated probabilities; each game uses earlier games only."""
+def expanding_probability_calibration(raw_probabilities, outcomes, dates, min_history=60):
+    """Calibrate each game using completed games from strictly earlier dates only.
+
+    All games on the same date receive probabilities from the same prior-date
+    training set. No result from the evaluation date can influence another
+    game on that date.
+    """
     raw = [float(x) for x in raw_probabilities]
     y = [int(x) for x in outcomes]
-    calibrated = []
-    audit_rows = []
-    for i, p in enumerate(raw):
-        prior_p = raw[:i]
-        prior_y = y[:i]
-        if len(prior_p) < min_history or len(set(prior_y)) < 2:
-            q = p
-            method = "Raw (calibration warm-up)"
+    day_keys = [pd.Timestamp(d).normalize() for d in dates]
+    calibrated = [None] * len(raw)
+    audit_rows = [None] * len(raw)
+    prior_indices = []
+
+    unique_days = sorted(set(day_keys))
+    for day in unique_days:
+        current_indices = [i for i, d in enumerate(day_keys) if d == day]
+        # Strictly earlier dates only; all same-day games are excluded.
+        train_indices = [i for i in prior_indices]
+        if len(train_indices) < min_history or len({y[i] for i in train_indices}) < 2:
+            for i in current_indices:
+                calibrated[i] = max(0.01, min(0.99, raw[i]))
+                audit_rows[i] = f"Raw (warm-up; {len(train_indices)} prior games)"
         else:
-            # Regularized Platt scaling on logit(raw p), Newton updates.
-            xvals = [math.log(max(1e-5, min(1-1e-5, z)) /
-                              (1-max(1e-5, min(1-1e-5, z)))) for z in prior_p]
-            mean_x = sum(xvals) / len(xvals)
-            mean_y = sum(prior_y) / len(prior_y)
+            xvals = [
+                math.log(max(1e-5, min(1-1e-5, raw[i])) /
+                         (1-max(1e-5, min(1-1e-5, raw[i]))))
+                for i in train_indices
+            ]
+            targets = [y[i] for i in train_indices]
             slope, intercept = 1.0, 0.0
+
+            # Regularized Platt scaling, fitted only on earlier dates.
             for _ in range(40):
-                g0 = 0.0
-                g1 = 0.0
-                h00 = 1e-3
-                h01 = 0.0
-                h11 = 1e-3
-                for x, target in zip(xvals, prior_y):
+                g0 = g1 = 0.0
+                h00, h01, h11 = 1e-3, 0.0, 1e-3
+                for x, target in zip(xvals, targets):
                     z = max(-30.0, min(30.0, intercept + slope*x))
                     pred = 1.0 / (1.0 + math.exp(-z))
-                    w = max(1e-6, pred*(1-pred))
-                    err = target-pred
-                    g0 += err
-                    g1 += err*x
-                    h00 += w
-                    h01 += w*x
-                    h11 += w*x*x
+                    weight = max(1e-6, pred*(1-pred))
+                    error = target-pred
+                    g0 += error
+                    g1 += error*x
+                    h00 += weight
+                    h01 += weight*x
+                    h11 += weight*x*x
                 det = h00*h11-h01*h01
                 if abs(det) < 1e-10:
                     break
                 step_i = (g0*h11-g1*h01)/det
                 step_s = (g1*h00-g0*h01)/det
                 intercept += max(-1.0, min(1.0, step_i))
-                slope += max(-0.5, min(0.5, step_s))
-                slope = max(0.05, min(5.0, slope))
+                slope = max(0.05, min(5.0, slope + max(-0.5, min(0.5, step_s))))
                 if abs(step_i)+abs(step_s) < 1e-6:
                     break
-            x = math.log(max(1e-5, min(1-1e-5, p)) /
-                         (1-max(1e-5, min(1-1e-5, p))))
-            z = max(-30.0, min(30.0, intercept+slope*x))
-            q = 1.0/(1.0+math.exp(-z))
-            method = "Expanding Platt (prior games only)"
-        q = max(0.01, min(0.99, q))
-        calibrated.append(q)
-        audit_rows.append(method)
+
+            for i in current_indices:
+                x = math.log(max(1e-5, min(1-1e-5, raw[i])) /
+                             (1-max(1e-5, min(1-1e-5, raw[i]))))
+                z = max(-30.0, min(30.0, intercept+slope*x))
+                q = 1.0/(1.0+math.exp(-z))
+                calibrated[i] = max(0.01, min(0.99, q))
+                audit_rows[i] = f"Expanding Platt (earlier dates; {len(train_indices)} games)"
+
+        # Add today's outcomes to the training pool only after every prediction
+        # for this date has been calibrated.
+        prior_indices.extend(current_indices)
+
     return calibrated, audit_rows
 
 
@@ -279,7 +294,7 @@ def model(history, h, a, neutral=False, target_date=None):
 
 
 today = date.today()
-st.caption("ESPN public scoreboard • V8 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
+st.caption("ESPN public scoreboard • V9 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
 mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis", "100-factor audit"], horizontal=True)
 
 if mode == "Daily scan":
@@ -385,7 +400,10 @@ elif mode == "Backtest":
         else:
             df = pd.DataFrame(results).sort_values("date").reset_index(drop=True)
             calibrated, calibration_method = expanding_probability_calibration(
-                df["p_home_raw"].tolist(), df["home_won"].tolist(), min_history=60
+                df["p_home_raw"].tolist(),
+                df["home_won"].tolist(),
+                df["date"].tolist(),
+                min_history=60
             )
             df["p_home"] = calibrated
             df["calibration_method"] = calibration_method
@@ -413,7 +431,7 @@ elif mode == "Backtest":
                                    (1-df.home_won)*(1-raw_p).apply(math.log)).mean())
             st.write("Raw (uncalibrated) Brier:", round(raw_brier, 4))
             st.write("Raw (uncalibrated) log loss:", round(raw_log_loss, 4))
-            st.write("Calibration warm-up:", "first 60 games use raw probabilities; subsequent games use prior games only.")
+            st.write("Calibration warm-up:", "first 60 prior-date games use raw probabilities; subsequent dates use earlier dates only.")
             calibration = df.copy()
             calibration["Probability band"] = pd.cut(
                 calibration.p_home,
@@ -442,7 +460,7 @@ elif mode == "Backtest":
             monthly_table["Total_MAE"] = monthly_table["Total_MAE"].round(2)
             st.markdown("### Results by month")
             st.dataframe(monthly_table, hide_index=True, use_container_width=True)
-            st.caption("V8 calibration is prequential: each probability is calibrated only with earlier backtest games. The first 60 games remain raw. Lower Brier score, log loss and MAE are better. This remains experimental.")
+            st.caption("V9 calibration is date-batched: each probability uses completed games from strictly earlier dates only. Same-date outcomes never train one another; the first 60 prior games remain raw. Lower Brier score, log loss and MAE are better. This remains experimental.")
             st.dataframe(df, use_container_width=True)
             st.download_button("Export backtest", df.to_csv(index=False), "backtest.csv", "text/csv")
 
@@ -873,4 +891,4 @@ else:
 st.caption("Model uses recent scoring, defense and venue splits. No injury or roster adjustments. Historical results do not guarantee future outcomes.")
 
 
-st.caption("V8 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
+st.caption("V9 is experimental. The 100-factor page is an availability catalogue; only verified scoreboard-derived signals are used. No injury, lineup or bookmaker-history data is assumed.")
