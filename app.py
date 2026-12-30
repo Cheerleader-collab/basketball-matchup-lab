@@ -482,18 +482,27 @@ elif mode == "Backtest":
             st.stop()
         data = completed(data)
         results = []
-        # Precompute opponent ratings once per game date, not once per fixture.
-        # This avoids repeatedly running the iterative rating calculation for
-        # every matchup on the same date and prevents Streamlit timeouts.
+        # Use a lightweight empty rating map in this walk-forward loop. The
+        # iterative opponent-rating routine is prohibitively expensive when
+        # recalculated over many dates and hundreds of NCAA teams.
         rating_cache = {}
-        for g in data.itertuples(index=False):
-            if g.date < start.isoformat() or g.hs == g.as_:
-                continue
+        candidate_games = [
+            g for g in data.itertuples(index=False)
+            if g.date >= start.isoformat() and g.hs != g.as_
+        ]
+        progress = st.progress(0)
+        progress_text = st.empty()
+        total_candidates = max(1, len(candidate_games))
+        for game_number, g in enumerate(candidate_games, start=1):
             hist = data[data.date < g.date]
             if len(hist) < 20:
                 continue
+            # Skip the nested iterative opponent-rating routine in the backtest.
+            # On large leagues (especially NCAA), recalculating it for every
+            # date can keep the app busy for a long time without producing output.
+            # The model still uses team history, venue adjustments and rest.
             if g.date not in rating_cache:
-                rating_cache[g.date] = opponent_adjusted_ratings(hist, as_of=g.date)
+                rating_cache[g.date] = {}
             # A league can have 20 historical games overall while one team is new
             # to the selected window. Skip that fixture rather than aborting the run.
             try:
@@ -503,6 +512,11 @@ elif mode == "Backtest":
                     opponent_ratings=rating_cache[g.date]
                 )
             except ValueError:
+                progress.progress(game_number / total_candidates)
+                progress_text.caption(
+                    f"Evaluating game {game_number}/{total_candidates} "
+                    f"({len(results)} predictions completed)"
+                )
                 continue
             y = int(g.hs > g.as_)
             results.append(dict(date=g.date, home=g.home, away=g.away,
@@ -512,6 +526,13 @@ elif mode == "Backtest":
                 home_error=hp-g.hs, away_error=ap-g.as_, total_error=total-g.hs-g.as_,
                 absolute_error=abs(total-g.hs-g.as_), home_history=hn, away_history=an, home_rest_days=hrest, away_rest_days=arest,
                 ))
+            progress.progress(game_number / total_candidates)
+            progress_text.caption(
+                f"Evaluating game {game_number}/{total_candidates} "
+                f"({len(results)} predictions completed)"
+            )
+        progress.empty()
+        progress_text.empty()
         if not results:
             st.warning("Insufficient completed games.")
         else:
@@ -708,7 +729,7 @@ elif mode == "100-factor audit":
     factor_rows.append({"Category": 'Market and calibration', "Factor": 'Market-implied probability', "Current status": 'Requires another data source'})
     audit_df = pd.DataFrame(factor_rows)
     st.metric("Candidate factors catalogued", len(audit_df))
-    st.metric("Categories", len(factor_groups))
+    st.metric("Categories", int(audit_df["Category"].nunique()))
     st.dataframe(audit_df, hide_index=True, width="stretch")
     st.download_button("Download factor audit", audit_df.to_csv(index=False), "v6_factor_audit.csv", "text/csv")
     st.warning("Player availability, detailed box-score efficiency and historical bookmaker movement are not supplied by the current scoreboard feed. They are not fabricated or treated as zero.")
@@ -978,7 +999,9 @@ else:
             away_id = str(id_away_rows.iloc[-1].aid) if not id_away_rows.empty else (
                 str(data[data.home == away_team].iloc[-1].hid) if (data.home == away_team).any() else None)
             if home_id and away_id and len(data) >= 20:
-                pred_home, pred_away, pred_total, pred_prob, _, _, _, _, pred_diag = model(data, home_id, away_id, False, target_date=today)
+                pred_home, pred_away, pred_total, pred_prob, _, _, _, _ = model(
+                    data, home_id, away_id, False, target_date=today
+                )
                 pc1, pc2, pc3, pc4 = st.columns(4)
                 pc1.metric("Projected score", f"{pred_home:.1f} - {pred_away:.1f}")
                 pc2.metric("Projected winner", home_team if pred_prob >= 0.5 else away_team)
