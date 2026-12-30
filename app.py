@@ -586,9 +586,37 @@ elif mode == "Backtest":
             df["correct"] = df["calibrated_correct"]
             df["brier"] = df["calibrated_brier"]
 
-            calibrated_mask = df["calibration_method"].astype(str).str.startswith("Platt")
+            calibrated_mask = df["calibration_method"].astype(str).str.startswith("Expanding Platt")
             calibrated_games = int(calibrated_mask.sum())
             raw_games = int(len(df) - calibrated_games)
+
+            # Compare calibration on exactly the same games where it was applied.
+            # Full-window metrics remain useful, but can hide calibration's effect
+            # because warm-up rows are intentionally unchanged.
+            if calibrated_games:
+                calibrated_subset = df.loc[calibrated_mask].copy()
+                subset_raw_p = calibrated_subset["p_home_raw"].clip(1e-6, 1-1e-6)
+                subset_cal_p = calibrated_subset["p_home"].clip(1e-6, 1-1e-6)
+                subset_raw_brier = float(
+                    ((subset_raw_p - calibrated_subset["home_won"]) ** 2).mean()
+                )
+                subset_cal_brier = float(
+                    ((subset_cal_p - calibrated_subset["home_won"]) ** 2).mean()
+                )
+                subset_raw_log_loss = float(-(
+                    calibrated_subset["home_won"] * subset_raw_p.apply(math.log) +
+                    (1-calibrated_subset["home_won"]) * (1-subset_raw_p).apply(math.log)
+                ).mean())
+                subset_cal_log_loss = float(-(
+                    calibrated_subset["home_won"] * subset_cal_p.apply(math.log) +
+                    (1-calibrated_subset["home_won"]) * (1-subset_cal_p).apply(math.log)
+                ).mean())
+                subset_raw_accuracy = float(
+                    ((subset_raw_p >= 0.5) == calibrated_subset["home_won"].astype(bool)).mean()
+                )
+                subset_cal_accuracy = float(
+                    ((subset_cal_p >= 0.5) == calibrated_subset["home_won"].astype(bool)).mean()
+                )
 
             eps = 1e-6
             raw_p = df["p_home_raw"].clip(eps, 1-eps)
@@ -613,17 +641,35 @@ elif mode == "Backtest":
                 {"Metric": "Log loss (lower is better)", "Raw": f"{raw_log_loss:.4f}", "Walk-forward calibrated": f"{calibrated_log_loss:.4f}"},
             ])
             st.dataframe(comparison, hide_index=True, width="stretch")
+            if calibrated_games:
+                st.markdown("#### Calibration effect on calibrated games only")
+                paired_comparison = pd.DataFrame([
+                    {"Metric": "Games", "Raw probabilities": calibrated_games, "Calibrated probabilities": calibrated_games},
+                    {"Metric": "Win accuracy", "Raw probabilities": f"{subset_raw_accuracy:.1%}", "Calibrated probabilities": f"{subset_cal_accuracy:.1%}"},
+                    {"Metric": "Brier score (lower is better)", "Raw probabilities": f"{subset_raw_brier:.4f}", "Calibrated probabilities": f"{subset_cal_brier:.4f}"},
+                    {"Metric": "Log loss (lower is better)", "Raw probabilities": f"{subset_raw_log_loss:.4f}", "Calibrated probabilities": f"{subset_cal_log_loss:.4f}"},
+                ])
+                st.dataframe(paired_comparison, hide_index=True, width="stretch")
             if calibrated_games == 0:
                 st.warning(
-                    f"Calibration has not started: all {len(df)} games used raw probabilities. "
-                    "The calibrator requires at least 60 completed games from strictly earlier dates. "
-                    "Increase the backtest history so later test dates have enough prior games."
+                    f"Calibration has not started: all {len(df)} test games used raw probabilities. "
+                    "The calibrator requires at least 60 earlier out-of-sample predictions."
                 )
             else:
-                st.success(
-                    f"Calibration was applied to {calibrated_games} of {len(df)} games. "
-                    f"The first {raw_games} games remained raw during warm-up."
+                st.info(
+                    f"Calibration was applied to {calibrated_games} of {len(df)} test games. "
+                    f"{raw_games} test games remained raw because the earlier-history requirement was not yet met."
                 )
+                if df.loc[calibrated_mask, "calibrated_brier"].mean() > df.loc[calibrated_mask, "raw_brier"].mean():
+                    st.warning(
+                        "On the calibrated subset, Brier score worsened versus raw probabilities. "
+                        "Treat calibration as experimental; do not assume it improves predictions."
+                    )
+                if calibrated_games < 100:
+                    st.caption(
+                        f"Only {calibrated_games} test games were calibrated. This is too small to establish "
+                        "a reliable calibration advantage; collect a larger walk-forward sample."
+                    )
             st.markdown("### Backtest coverage")
             coverage = len(df) / max(1, test_candidate_count)
             warmup_predictions = int((all_predictions["date"] < start.isoformat()).sum())
