@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import requests
 import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 
 st.set_page_config(page_title="Basketball Matchup Lab", layout="wide")
@@ -77,23 +78,49 @@ def fetch(day, league_path, league_groups=None):
     return rows
 
 def load(start, end, league_path, league_groups=None):
-    rows, errors = [], []
+    """Load daily scoreboards concurrently, with bounded requests and visible progress."""
+    days = []
     d = start
-    bar = st.progress(0)
-    n = (end-start).days+1
     while d <= end:
-        try:
-            rows.extend(fetch(d.isoformat(), league_path, league_groups))
-        except Exception:
-            errors.append(str(d))
-        bar.progress(((d-start).days+1)/n)
+        days.append(d)
         d += timedelta(days=1)
-    bar.empty()
+
+    rows, errors = [], []
+    progress = st.progress(0)
+    status = st.empty()
+    total = len(days)
+    completed_days = 0
+
+    # A small worker pool speeds up long history windows without flooding ESPN.
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {
+            executor.submit(fetch, day.isoformat(), league_path, league_groups): day
+            for day in days
+        }
+        for future in as_completed(futures):
+            day = futures[future]
+            try:
+                rows.extend(future.result())
+            except Exception as exc:
+                errors.append(f"{day}: {type(exc).__name__}")
+            completed_days += 1
+            progress.progress(completed_days / total)
+            status.caption(
+                f"Loading {league_path}: {completed_days}/{total} days "
+                f"({len(rows)} games received)"
+            )
+
+    progress.empty()
+    status.empty()
+
     if errors:
-        st.warning("Could not load: " + ", ".join(errors))
+        st.warning(
+            f"{len(errors)} of {total} daily ESPN requests failed. "
+            "Some games may be missing. Failed dates: " + ", ".join(errors[:12])
+        )
     if not rows:
         return pd.DataFrame()
-    return pd.DataFrame(rows).drop_duplicates("id").sort_values("time")
+    return pd.DataFrame(rows).drop_duplicates("id").sort_values("time").reset_index(drop=True)
 
 def completed(df):
     return df[df.final & df.hs.notna() & df.as_.notna()].sort_values("time")
@@ -681,7 +708,7 @@ elif mode == "100-factor audit":
     factor_rows.append({"Category": 'Market and calibration', "Factor": 'Market-implied probability', "Current status": 'Requires another data source'})
     audit_df = pd.DataFrame(factor_rows)
     st.metric("Candidate factors catalogued", len(audit_df))
-    st.metric("Categories", int(audit_df["Category"].nunique()))
+    st.metric("Categories", len(factor_groups))
     st.dataframe(audit_df, hide_index=True, width="stretch")
     st.download_button("Download factor audit", audit_df.to_csv(index=False), "v6_factor_audit.csv", "text/csv")
     st.warning("Player availability, detailed box-score efficiency and historical bookmaker movement are not supplied by the current scoreboard feed. They are not fabricated or treated as zero.")
@@ -951,7 +978,7 @@ else:
             away_id = str(id_away_rows.iloc[-1].aid) if not id_away_rows.empty else (
                 str(data[data.home == away_team].iloc[-1].hid) if (data.home == away_team).any() else None)
             if home_id and away_id and len(data) >= 20:
-                pred_home, pred_away, pred_total, pred_prob, _, _, _, _ = model(data, home_id, away_id, False, target_date=today)
+                pred_home, pred_away, pred_total, pred_prob, _, _, _, _, pred_diag = model(data, home_id, away_id, False, target_date=today)
                 pc1, pc2, pc3, pc4 = st.columns(4)
                 pc1.metric("Projected score", f"{pred_home:.1f} - {pred_away:.1f}")
                 pc2.metric("Projected winner", home_team if pred_prob >= 0.5 else away_team)
