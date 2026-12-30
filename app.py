@@ -545,31 +545,66 @@ elif mode == "Backtest":
             )
             df["p_home"] = calibrated
             df["calibration_method"] = calibration_method
-            df["correct"] = ((df["p_home"] >= 0.5) == df["home_won"].astype(bool)).astype(int)
-            df["brier"] = (df["p_home"] - df["home_won"]) ** 2
+
+            # Score raw and walk-forward-calibrated probabilities independently.
+            df["raw_correct"] = ((df["p_home_raw"] >= 0.5) == df["home_won"].astype(bool)).astype(int)
+            df["calibrated_correct"] = ((df["p_home"] >= 0.5) == df["home_won"].astype(bool)).astype(int)
+            df["raw_brier"] = (df["p_home_raw"] - df["home_won"]) ** 2
+            df["calibrated_brier"] = (df["p_home"] - df["home_won"]) ** 2
+            df["correct"] = df["calibrated_correct"]
+            df["brier"] = df["calibrated_brier"]
+
+            calibrated_mask = df["calibration_method"].astype(str).str.startswith("Platt")
+            calibrated_games = int(calibrated_mask.sum())
+            raw_games = int(len(df) - calibrated_games)
+
+            eps = 1e-6
+            raw_p = df["p_home_raw"].clip(eps, 1-eps)
+            calibrated_p = df["p_home"].clip(eps, 1-eps)
+            raw_log_loss = float(-(df.home_won*raw_p.apply(math.log) +
+                                   (1-df.home_won)*(1-raw_p).apply(math.log)).mean())
+            calibrated_log_loss = float(-(df.home_won*calibrated_p.apply(math.log) +
+                                          (1-df.home_won)*(1-calibrated_p).apply(math.log)).mean())
+
             a,b,c,d = st.columns(4)
             a.metric("Games", len(df))
-            b.metric("Win accuracy", f"{df.correct.mean():.1%}")
-            c.metric("Brier score", f"{df.brier.mean():.3f}")
+            b.metric("Raw accuracy", f"{df.raw_correct.mean():.1%}")
+            c.metric("Raw Brier", f"{df.raw_brier.mean():.3f}")
             d.metric("Total MAE", f"{df.absolute_error.mean():.2f}")
+
+            st.markdown("### Raw vs calibrated performance")
+            comparison = pd.DataFrame([
+                {"Metric": "Games scored", "Raw": len(df), "Walk-forward calibrated": len(df)},
+                {"Metric": "Games actually calibrated", "Raw": 0, "Walk-forward calibrated": calibrated_games},
+                {"Metric": "Win accuracy", "Raw": f"{df.raw_correct.mean():.1%}", "Walk-forward calibrated": f"{df.calibrated_correct.mean():.1%}"},
+                {"Metric": "Brier score (lower is better)", "Raw": f"{df.raw_brier.mean():.4f}", "Walk-forward calibrated": f"{df.calibrated_brier.mean():.4f}"},
+                {"Metric": "Log loss (lower is better)", "Raw": f"{raw_log_loss:.4f}", "Walk-forward calibrated": f"{calibrated_log_loss:.4f}"},
+            ])
+            st.dataframe(comparison, hide_index=True, width="stretch")
+            if calibrated_games == 0:
+                st.warning(
+                    f"Calibration has not started: all {len(df)} games used raw probabilities. "
+                    "The calibrator requires at least 60 completed games from strictly earlier dates. "
+                    "Increase the backtest history so later test dates have enough prior games."
+                )
+            else:
+                st.success(
+                    f"Calibration was applied to {calibrated_games} of {len(df)} games. "
+                    f"The first {raw_games} games remained raw during warm-up."
+                )
             st.write("Home points MAE:", round(df.home_error.abs().mean(), 2))
             st.write("Away points MAE:", round(df.away_error.abs().mean(), 2))
             st.write("Home scoring bias:", round(df.home_error.mean(), 2))
             st.write("Away scoring bias:", round(df.away_error.mean(), 2))
             st.write("Predicted home favorites:", f"{(df.p_home>=.5).mean():.1%}")
             st.write("Actual home wins:", f"{df.home_won.mean():.1%}")
-            eps = 1e-6
-            clipped_p = df.p_home.clip(eps, 1-eps)
-            log_loss = -(df.home_won * clipped_p.apply(math.log) +
-                         (1-df.home_won) * (1-clipped_p).apply(math.log)).mean()
-            st.write("Log loss:", round(float(log_loss), 4))
-            raw_p = df["p_home_raw"].clip(eps, 1-eps)
-            raw_brier = float(((df["p_home_raw"]-df["home_won"])**2).mean())
-            raw_log_loss = float(-(df.home_won*raw_p.apply(math.log) +
-                                   (1-df.home_won)*(1-raw_p).apply(math.log)).mean())
-            st.write("Raw (uncalibrated) Brier:", round(raw_brier, 4))
-            st.write("Raw (uncalibrated) log loss:", round(raw_log_loss, 4))
-            st.write("Calibration warm-up:", "first 60 prior-date games use raw probabilities; subsequent dates use earlier dates only.")
+            st.write("Raw log loss:", round(raw_log_loss, 4))
+            st.write("Walk-forward calibrated log loss:", round(calibrated_log_loss, 4))
+            st.write(
+                "Calibration rule:",
+                "A game is calibrated only when at least 60 completed games from strictly earlier dates are available. "
+                "Games on the same date never train one another."
+            )
             calibration = df.copy()
             calibration["Probability band"] = pd.cut(
                 calibration.p_home,
@@ -583,8 +618,24 @@ elif mode == "Backtest":
             ).reset_index()
             calibration_table["Mean_predicted_home_win"] = (100*calibration_table["Mean_predicted_home_win"]).round(1)
             calibration_table["Actual_home_win_rate"] = (100*calibration_table["Actual_home_win_rate"]).round(1)
-            st.markdown("### Probability calibration")
+            st.markdown("### Probability calibration (walk-forward probabilities)")
             st.dataframe(calibration_table, hide_index=True, width="stretch")
+
+            raw_calibration = df.copy()
+            raw_calibration["Probability band"] = pd.cut(
+                raw_calibration.p_home_raw,
+                bins=[0, .4, .5, .6, .7, .8, .9, 1.0],
+                include_lowest=True
+            )
+            raw_table = raw_calibration.groupby("Probability band", observed=False).agg(
+                Games=("home_won", "size"),
+                Mean_predicted_home_win=("p_home_raw", "mean"),
+                Actual_home_win_rate=("home_won", "mean")
+            ).reset_index()
+            raw_table["Mean_predicted_home_win"] = (100*raw_table["Mean_predicted_home_win"]).round(1)
+            raw_table["Actual_home_win_rate"] = (100*raw_table["Actual_home_win_rate"]).round(1)
+            st.markdown("### Probability calibration (raw model probabilities)")
+            st.dataframe(raw_table, hide_index=True, width="stretch")
             monthly = df.copy()
             monthly["Month"] = pd.to_datetime(monthly.date).dt.to_period("M").astype(str)
             monthly_table = monthly.groupby("Month").agg(
@@ -598,7 +649,12 @@ elif mode == "Backtest":
             monthly_table["Total_MAE"] = monthly_table["Total_MAE"].round(2)
             st.markdown("### Results by month")
             st.dataframe(monthly_table, hide_index=True, width="stretch")
-            st.caption("V10 calibration is date-batched: each probability uses completed games from strictly earlier dates only. Same-date outcomes never train one another; the first 60 prior games remain raw. Lower Brier score, log loss and MAE are better. This remains experimental.")
+            st.caption(
+                "Walk-forward calibration is date-batched: each game can use only completed games from strictly earlier dates. "
+                "Same-date outcomes never train one another. Raw and calibrated metrics are both reported; "
+                "if no game has 60 earlier games available, the calibrated column will equal the raw column. "
+                "Lower Brier score, log loss and MAE are better. This remains experimental."
+            )
             st.dataframe(df, width="stretch")
             st.download_button("Export backtest", df.to_csv(index=False), "backtest.csv", "text/csv")
 
