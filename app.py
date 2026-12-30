@@ -229,7 +229,7 @@ if mode == "Daily scan":
                         continue
                     # Some teams may have no completed game in the selected lookback.
                     try:
-                        hp, ap, total, p, hn, an, hrest, arest, diag = model(
+                        hp, ap, total, p, hn, an, hrest, arest = model(
                             hist, g.hid, g.aid, g.neutral, target_date=target
                         )
                     except ValueError:
@@ -239,7 +239,6 @@ if mode == "Daily scan":
                         "Projected home": hp, "Projected away": ap, "Projected total": total,
                         "Margin": round(hp-ap, 1), "Home history": hn, "Away history": an,
                         "Home rest days": hrest, "Away rest days": arest,
-                        "Elo difference": round(diag["elo_diff"], 1), "Effective SD": round(diag["effective_sd"], 2),
                         "Status": g.status, "Total line": config["total"]})
                 st.session_state["scan"] = (key, rows)
     saved = st.session_state.get("scan")
@@ -293,7 +292,7 @@ elif mode == "Backtest":
             # A league can have 20 historical games overall while one team is new
             # to the selected window. Skip that fixture rather than aborting the run.
             try:
-                hp, ap, total, p, hn, an, hrest, arest, diag = model(
+                hp, ap, total, p, hn, an, hrest, arest = model(
                     hist, g.hid, g.aid, g.neutral, target_date=g.date
                 )
             except ValueError:
@@ -305,7 +304,7 @@ elif mode == "Backtest":
                 actual_home=g.hs, actual_away=g.as_, actual_total=g.hs+g.as_,
                 home_error=hp-g.hs, away_error=ap-g.as_, total_error=total-g.hs-g.as_,
                 absolute_error=abs(total-g.hs-g.as_), home_history=hn, away_history=an, home_rest_days=hrest, away_rest_days=arest,
-                elo_diff=round(diag["elo_diff"], 2), effective_sd=round(diag["effective_sd"], 3)))
+                ))
         if not results:
             st.warning("Insufficient completed games.")
         else:
