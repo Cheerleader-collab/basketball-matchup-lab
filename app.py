@@ -3,7 +3,7 @@ import pandas as pd
 import requests
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, timedelta
+from datetime import date, timedelta, datetime, timezone
 
 st.set_page_config(page_title="Basketball Matchup Lab", layout="wide")
 st.title("🏀 Basketball Matchup Lab")
@@ -424,7 +424,7 @@ def model(history, h, a, neutral=False, target_date=None, opponent_ratings=None)
 
 today = date.today()
 st.caption("ESPN public scoreboard • V10 experimental model: shrunk historical home-court estimate and volatility-aware win uncertainty. Player/market factors require separate data sources.")
-mode = st.radio("Workspace", ["Daily scan", "Backtest", "Data explorer", "Match analysis", "100-factor audit"], horizontal=True)
+mode = st.radio("Workspace", ["Daily scan", "Prediction archive", "Backtest", "Data explorer", "Match analysis", "100-factor audit"], horizontal=True)
 
 if mode == "Daily scan":
     target = st.date_input("Game date", today)
@@ -453,13 +453,29 @@ if mode == "Daily scan":
                         )
                     except ValueError:
                         continue
-                    rows.append({"Home": g.home, "Away": g.away,
+                    rows.append({"Prediction ID": f"{league}:{g.id}",
+                        "Game ID": str(g.id), "Date": str(g.date), "League": league,
+                        "Model version": "V10-frozen-test",
+                        "Predicted at UTC": datetime.now(timezone.utc).isoformat(),
+                        "Home": g.home, "Away": g.away,
                         "Home win %": round(100*p, 1), "Away win %": round(100*(1-p), 1),
+                        "Raw home probability": round(p, 6),
                         "Projected home": hp, "Projected away": ap, "Projected total": total,
                         "Margin": round(hp-ap, 1), "Home history": hn, "Away history": an,
                         "Home rest days": hrest, "Away rest days": arest,
-                        "Status": g.status, "Total line": config["total"]})
+                        "Status": g.status, "Total line": config["total"],
+                        "Actual home score": None, "Actual away score": None,
+                        "Actual home win": None, "Result status": "PENDING"})
                 st.session_state["scan"] = (key, rows)
+                if rows:
+                    new_archive = pd.DataFrame(rows)
+                    old_archive = st.session_state.get("prediction_archive", pd.DataFrame())
+                    merged = pd.concat([old_archive, new_archive], ignore_index=True)
+                    st.session_state["prediction_archive"] = (
+                        merged.drop_duplicates("Prediction ID", keep="last")
+                        .sort_values(["Date", "League", "Home"])
+                        .reset_index(drop=True)
+                    )
     saved = st.session_state.get("scan")
     if saved and saved[0] == key:
         if not saved[1]:
@@ -486,6 +502,124 @@ if mode == "Daily scan":
             st.write(f"Home win: {g['Home win %']}% | Away win: {g['Away win %']}%")
             st.write(f"Total lean: {g['Total lean']} ({g['Difference']:+.1f} points)")
             st.caption("Daily-scan probabilities are raw model estimates; walk-forward calibration is learned only during historical backtests. A total lean is not a probability.")
+
+
+elif mode == "Prediction archive":
+    st.subheader("Prospective prediction archive")
+    st.caption(
+        "Records predictions made by Daily scan before games start. "
+        "The archive is session-based unless you download the CSV and upload it again after a restart."
+    )
+
+    uploaded_archive = st.file_uploader(
+        "Upload an existing prediction archive CSV (optional)",
+        type=["csv"],
+        key="prediction_archive_upload"
+    )
+    if uploaded_archive is not None:
+        try:
+            imported = pd.read_csv(uploaded_archive)
+            required = {"Prediction ID", "Game ID", "Date", "League", "Home", "Away",
+                        "Raw home probability", "Model version"}
+            missing = required - set(imported.columns)
+            if missing:
+                st.error("This CSV is missing required archive columns: " + ", ".join(sorted(missing)))
+            else:
+                current = st.session_state.get("prediction_archive", pd.DataFrame())
+                combined = pd.concat([current, imported], ignore_index=True)
+                st.session_state["prediction_archive"] = (
+                    combined.drop_duplicates("Prediction ID", keep="last")
+                    .sort_values(["Date", "League", "Home"])
+                    .reset_index(drop=True)
+                )
+                st.success(f"Imported and merged {len(imported)} archive rows.")
+        except Exception as exc:
+            st.error(f"Could not read archive CSV: {type(exc).__name__}: {exc}")
+
+    archive = st.session_state.get("prediction_archive", pd.DataFrame()).copy()
+    if archive.empty:
+        st.info("No predictions have been archived yet. Run Daily scan and its predictions will appear here.")
+    else:
+        if "Result status" not in archive:
+            archive["Result status"] = "PENDING"
+        pending_dates = pd.to_datetime(
+            archive.loc[archive["Result status"] != "FINAL", "Date"],
+            errors="coerce"
+        ).dropna()
+        if st.button("Refresh actual results from ESPN", type="primary"):
+            if pending_dates.empty:
+                st.info("There are no pending games to refresh.")
+            else:
+                updated = archive.copy()
+                refreshed_rows = 0
+                with st.spinner("Checking archived game results with ESPN..."):
+                    for league_name, league_rows in updated[
+                        updated["Result status"] != "FINAL"
+                    ].groupby("League"):
+                        league_config = LEAGUES.get(league_name)
+                        if league_config is None:
+                            continue
+                        league_dates = pd.to_datetime(league_rows["Date"], errors="coerce").dropna()
+                        if league_dates.empty:
+                            continue
+                        results_data = load(
+                            league_dates.min().date(),
+                            league_dates.max().date(),
+                            league_config["path"],
+                            league_config["groups"]
+                        )
+                        if results_data.empty:
+                            continue
+                        by_id = results_data.drop_duplicates("id").set_index("id")
+                        for idx, record in league_rows.iterrows():
+                            game_id = str(record["Game ID"])
+                            if game_id in by_id.index:
+                                game = by_id.loc[game_id]
+                                if isinstance(game, pd.DataFrame):
+                                    game = game.iloc[-1]
+                                if bool(game["final"]) and pd.notna(game["hs"]) and pd.notna(game["as_"]):
+                                    updated.at[idx, "Actual home score"] = float(game["hs"])
+                                    updated.at[idx, "Actual away score"] = float(game["as_"])
+                                    updated.at[idx, "Actual home win"] = int(float(game["hs"]) > float(game["as_"]))
+                                    updated.at[idx, "Result status"] = "FINAL"
+                                    refreshed_rows += 1
+                st.session_state["prediction_archive"] = updated
+                archive = updated
+                finalized = int((archive["Result status"] == "FINAL").sum())
+                st.success(
+                    f"Results refreshed. {refreshed_rows} new games finalized; "
+                    f"{finalized} archived games have final scores."
+                )
+
+        archive = st.session_state.get("prediction_archive", archive).copy()
+        final_mask = archive.get("Result status", pd.Series(index=archive.index, dtype=str)).eq("FINAL")
+        st.metric("Archived predictions", len(archive))
+        st.metric("Games with final results", int(final_mask.sum()))
+        if final_mask.any():
+            scored = archive.loc[final_mask].copy()
+            scored["Raw correct"] = (
+                (pd.to_numeric(scored["Raw home probability"], errors="coerce") >= 0.5)
+                == pd.to_numeric(scored["Actual home win"], errors="coerce").astype(bool)
+            )
+            scored["Raw Brier"] = (
+                pd.to_numeric(scored["Raw home probability"], errors="coerce")
+                - pd.to_numeric(scored["Actual home win"], errors="coerce")
+            ) ** 2
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Live sample accuracy", f"{scored['Raw correct'].mean():.1%}")
+            m2.metric("Live sample Brier", f"{scored['Raw Brier'].mean():.4f}")
+            m3.metric("Final games", len(scored))
+        st.dataframe(archive, hide_index=True, width="stretch")
+        st.download_button(
+            "Download prediction archive CSV",
+            archive.to_csv(index=False),
+            "basketball_prediction_archive.csv",
+            "text/csv"
+        )
+        st.caption(
+            "Important: Streamlit Community Cloud may restart and clear session memory. "
+            "Download the archive after each scan and keep a backup. Upload the latest CSV when reopening the app."
+        )
 
 elif mode == "Backtest":
     end = st.date_input("End date", today-timedelta(days=1))
